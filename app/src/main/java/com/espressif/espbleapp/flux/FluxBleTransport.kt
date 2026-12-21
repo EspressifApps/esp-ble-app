@@ -227,6 +227,16 @@ class FluxBleTransport(
             becomeReady(gatt)
         }
 
+        override fun onPhyUpdate(gatt: BluetoothGatt, txPhy: Int, rxPhy: Int, status: Int) {
+            if (!isCurrentGatt(gatt)) return
+            log("PHY updated: txPhy=$txPhy, rxPhy=$rxPhy (status=$status)")
+        }
+
+        override fun onPhyRead(gatt: BluetoothGatt, txPhy: Int, rxPhy: Int, status: Int) {
+            if (!isCurrentGatt(gatt)) return
+            log("PHY read: txPhy=$txPhy, rxPhy=$rxPhy (status=$status)")
+        }
+
         override fun onCharacteristicChanged(
             gatt: BluetoothGatt,
             characteristic: BluetoothGattCharacteristic,
@@ -508,6 +518,21 @@ class FluxBleTransport(
         }
         enterStage(FluxConnectionStage.READY, FluxLinkState.Ready)
         log("Flux GATT ready (MTU=$negotiatedMtu, maxMessageBytes=$maxMessageBytes)")
+        log("Tuning connection parameters: requesting HIGH connection priority (interval 7.5ms-15ms)...")
+        runCatching {
+            client.requestConnectionPriority(BluetoothGatt.CONNECTION_PRIORITY_HIGH)
+        }
+        log("Tuning connection parameters: requesting LE 2M PHY...")
+        runCatching {
+            client.setPreferredPhy(
+                BluetoothDevice.PHY_LE_2M,
+                BluetoothDevice.PHY_LE_2M,
+                BluetoothDevice.PHY_OPTION_NO_PREFERRED,
+            )
+        }
+        runCatching {
+            client.readPhy()
+        }
     }
 
     private suspend fun writeRxPacket(packet: ByteArray, onSubmitted: (() -> Unit)? = null) {

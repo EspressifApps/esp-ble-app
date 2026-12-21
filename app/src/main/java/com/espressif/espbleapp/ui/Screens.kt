@@ -939,6 +939,7 @@ fun ImageScreen(vm: MainViewModel) {
         }
         vm.onBadgeImagePicked(uri.toString(), stream)
     }
+    */
 
     Column(
         Modifier
@@ -946,6 +947,19 @@ fun ImageScreen(vm: MainViewModel) {
             .verticalScroll(rememberScrollState()),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
+        Text(
+            when {
+                isAp -> stringResource(R.string.controls_current_ap, ESL_AP_LOCAL_ID)
+                tag != null -> stringResource(
+                    R.string.controls_current_tag,
+                    tag.bleAddr,
+                    tag.eslId,
+                    tag.groupId,
+                )
+                else -> stringResource(R.string.controls_no_tag)
+            },
+        )
+        /*
         BadgeUploadSection(
             edit = badgeEdit,
             busy = busy,
@@ -961,6 +975,7 @@ fun ImageScreen(vm: MainViewModel) {
             onUploadAp = vm::uploadBadgeToAp,
             onUploadTag = vm::uploadBadgeAndTransfer,
         )
+        */
 
         EpaperTagSection(
             edit = edit,

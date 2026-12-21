@@ -137,8 +137,8 @@
     <string name="tags_scanned_section">Discovered Tags</string>
     <string name="tags_inventory_section">Provisioned Tags</string>
     <string name="tags_ap_title">AP (this gateway)</string>
-    <string name="tags_ap_detail">esl_id=%1$d · local display, not an ESL Tag</string>
-    <string name="tags_ap_hint">Cannot provision or unassociate. Display/refresh use the AP image slots.</string>
+    <string name="tags_ap_detail">esl_id=%1$d(Designed by this APP)</string>
+    <string name="tags_ap_hint">ESL AP manages, synchronizes, monitors, and controls ESL tags.</string>
     <string name="tags_provision">Provision</string>
     <string name="tags_provision_group_title">Select provision Group</string>
     <string name="tags_provision_group_body">Target: %1$s\nChoose a fixed Group (0–3). Free-form input is not supported in this demo.</string>
