@@ -242,6 +242,34 @@
     <string name="badge_err_no_frame">尚无转换后的吧唧帧 — 请先选择图片</string>
     <string name="badge_err_unsupported_ap">当前 AP 未声明吧唧图片能力</string>
     <string name="badge_err_unsupported_tag">所选 Tag 不是 Full RGB 480×480 吧唧</string>
+    <string name="tag_quarantine_unassociated">价签已丢失关联信息。请保持价签上电，重新配网会保留原组号和 ESL ID。</string>
+    <string name="tag_reprovision">重新配网（保留组号和 ESL ID）</string>
+    <string name="tag_provision_running">正在配网，请保持价签上电…</string>
+    <string name="progress_sending">正在发送请求 · %1$s</string>
+    <string name="progress_provision">正在配网 · 等待 %1$s 同步</string>
+    <string name="progress_connecting">正在连接价签 %1$s…</string>
+    <string name="progress_retrying">正在重试连接 %1$s…</string>
+    <string name="progress_configuring">已连接 · 正在配置价签 %1$s…</string>
+    <string name="progress_synchronizing">正在等待 PAST 同步 · %1$s</string>
+    <string name="progress_waiting">%1$s · 等待执行结果…</string>
+    <string name="progress_transfer">传输图片</string>
+    <string name="progress_upload_ap">正在上传图片到 AP…</string>
+    <string name="progress_connect_tag">正在连接 TAG…</string>
+    <string name="progress_transfer_tag">正在传输图片到 TAG…</string>
+    <string name="msg_provision_complete">%1$s 配网完成，已同步 · 组号 %2$d，ESL ID %3$d</string>
+    <string name="msg_provision_failed">%1$s 配网失败（%2$s）</string>
+    <string name="msg_task_failed">%1$s 操作失败（%2$s）</string>
+    <string name="msg_task_disconnected">连接已断开，请重新连接并刷新以确认 %1$s 的执行结果。</string>
+    <string name="msg_task_timeout">等待 %1$s 的执行结果超时，请刷新确认。</string>
+    <string name="msg_group_submitted">%1$s 广播已提交，价签不会逐个应答。</string>
+    <string name="tag_reprovision_incomplete">配网未完成，原组号和 ESL ID 已保留。</string>
+    <string name="tag_reprovision_retry">重试配网</string>
+    <string name="tag_reprovision_cancel">取消配网并移除</string>
+    <string name="tag_reprovision_unsupported">价签已丢失关联信息。此 AP 不支持保留 ID 重新配网，可在“控制”中解除关联后重新扫描。</string>
+    <string name="tag_remove">移除设备</string>
+    <string name="tag_remove_confirm">从 AP 移除 %1$s？组 %2$d 的 ESL ID %3$d 将被释放，无法继续本次配网。</string>
+    <string name="msg_reprovision_complete">%1$s 已重新配网，组号和 ESL ID 保持不变。</string>
+    <string name="msg_reprovision_failed">%1$s 重新配网失败（%2$s）</string>
 
     <string name="settings_title">设置</string>
     <string name="settings_language">语言</string>
@@ -253,8 +281,6 @@
     <string name="msg_select_tag">请先选择 Tag</string>
     <string name="msg_busy">忙: %1$s</string>
     <string name="msg_done">完成: %1$s</string>
-    <string name="msg_provision_started">配网已启动 esl_id=%1$d group_id=%2$d</string>
-    <string name="msg_unassociate_started">解除关联已启动 esl_id=%1$d</string>
     <string name="busy_scan_devices">扫描设备</string>
     <string name="busy_stop_scan">停止扫描</string>
     <string name="busy_connect">连接 %1$s</string>

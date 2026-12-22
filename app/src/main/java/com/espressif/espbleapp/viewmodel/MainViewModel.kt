@@ -24,7 +24,9 @@ import com.espressif.espbleapp.data.LogLine
 import com.espressif.espbleapp.data.PROVISION_GROUP_CHOICES
 import com.espressif.espbleapp.data.ScannedTag
 import com.espressif.espbleapp.data.TagRecord
+import com.espressif.espbleapp.data.TaskKind
 import com.espressif.espbleapp.data.TaskRecord
+import com.espressif.espbleapp.data.TaskStatus
 import com.espressif.espbleapp.image.BinaryImageEncoder
 import com.espressif.espbleapp.image.BadgeImageEncoder
 import com.espressif.espbleapp.image.EpaperComposeOptions
@@ -32,12 +34,8 @@ import com.espressif.espbleapp.image.EpaperFrameComposer
 import com.espressif.espbleapp.image.EpaperScaleMode
 import com.espressif.espbleapp.image.ImageBitmapLoader
 import com.espressif.espbleapp.image.ImageUploadIds
-import com.espressif.espbleapp.protocol.EslCommands
 import com.espressif.espbleapp.protocol.EslErrors
-import com.espressif.espbleapp.protocol.EslEvents
 import com.espressif.espbleapp.protocol.EslRpcException
-import com.espressif.espbleapp.protocol.boolOrNull
-import com.espressif.espbleapp.protocol.string
 import com.espressif.espbleapp.repository.ApRepository
 import com.espressif.espbleapp.settings.AppLanguage
 import com.espressif.espbleapp.settings.AppSettingsRepository
@@ -51,7 +49,6 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
 
 class MainViewModel(app: Application) : AndroidViewModel(app) {
@@ -63,6 +60,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     val helloInfo: StateFlow<HelloInfo?> = repo.rpc.helloInfo
     val apStatus: StateFlow<ApStatus> = repo.rpc.apStatus
     val tags: StateFlow<List<TagRecord>> = repo.rpc.tags
+    val inventorySession = repo.rpc.inventorySession
     val scannedTags: StateFlow<List<ScannedTag>> = repo.rpc.scannedTags
     val tasks: StateFlow<List<TaskRecord>> = repo.rpc.tasks
     val logs: StateFlow<List<LogLine>> = repo.rpc.logs
@@ -107,22 +105,12 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     init {
         repo.start()
-        connectionState.stateIn(viewModelScope, SharingStarted.Eagerly, ApConnectionState.Idle)
+        viewModelScope.launch {
+            inventorySession.collect { selectAp() }
+        }
         viewModelScope.launch {
             tags.collect { list ->
                 _selectedTarget.value = ControlTargetResolver.retainOrFallback(_selectedTarget.value, list)
-            }
-        }
-        viewModelScope.launch {
-            repo.rpc.events.collect { event ->
-                if (event.name != EslEvents.COMMAND_RESULT) return@collect
-                val cmd = event.raw.string("cmd")
-                if (cmd != EslCommands.DISPLAY_IMAGE && cmd != EslCommands.REFRESH_DISPLAY) {
-                    return@collect
-                }
-                if (event.raw.boolOrNull("ap_displayed") == false) {
-                    _message.value = UiMessage.res(R.string.msg_ap_slot_skipped)
-                }
             }
         }
     }
@@ -183,11 +171,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         connect(addr)
     }
 
-    fun disconnect() = launchBusy(R.string.busy_disconnect) {
+    fun disconnect() = launchBusy(R.string.busy_disconnect, allowWhileWaiting = true) {
         repo.transport.disconnect()
     }
 
-    fun refreshStatus() = launchBusy(R.string.busy_refresh_status) {
+    fun refreshStatus() = launchBusy(R.string.busy_refresh_status, allowWhileWaiting = true) {
         repo.rpc.getApStatus()
         repo.rpc.listTags()
     }
@@ -201,10 +189,27 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         repo.rpc.scanStop()
     }
 
-    fun provisionScannedTag(tag: ScannedTag, groupId: Int) = launchBusy(R.string.busy_provision, tag.bleAddr) {
+    fun provisionScannedTag(tag: ScannedTag, groupId: Int) = launchTask(tag.bleAddr) {
         require(groupId in PROVISION_GROUP_CHOICES) { "groupId must be 0..3" }
-        val result = repo.rpc.provisionTag(tag.bleAddr, tag.addrType, groupId = groupId)
-        _message.value = UiMessage.res(R.string.msg_provision_started, result.eslId, result.groupId)
+        require(scannedTags.value.any { it.bleAddr == tag.bleAddr && it.addrType == tag.addrType })
+        require(tags.value.none { it.bleAddr.equals(tag.bleAddr, ignoreCase = true) })
+        repo.rpc.provisionTag(tag.bleAddr, tag.addrType, groupId = groupId)
+    }
+
+    fun provisionKnownTag(tag: TagRecord) = launchTask(tag.bleAddr) {
+        if (tag.canRetryProvision) repo.rpc.retryProvision(tag) else repo.rpc.reprovisionTag(tag)
+    }
+
+    fun removeTag(tag: TagRecord) = launchBusyLabel(tag.bleAddr) {
+        require(tag in tags.value && tasks.value.none { it.provisioning(tag) })
+        if (tag.canRetryProvision || tag.canRetryReprovision) {
+            repo.rpc.cancelProvision(tag)
+            repo.rpc.listTags()
+            UiMessage.res(R.string.msg_done, tag.bleAddr)
+        } else {
+            require(tag.canReprovision)
+            awaitTaskMessage(tag.bleAddr, repo.rpc.unassociateTag(tag))
+        }
     }
 
     fun pingSelected() = runOnPawrTarget { eslId, groupId, _ ->
@@ -254,9 +259,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    private suspend fun sendApAwareDisplay(eslId: Int, block: suspend () -> Unit) {
+    private suspend fun sendApAwareDisplay(eslId: Int, block: suspend () -> TaskRecord): TaskRecord {
         try {
-            block()
+            return block()
         } catch (t: Throwable) {
             if (t is EslRpcException &&
                 t.code == EslErrors.TAG_NOT_FOUND &&
@@ -268,9 +273,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun unassociateSelected() = runOnSelected { tag ->
-        repo.rpc.unassociateTag(tag.eslId, tag.groupId)
-        _message.value = UiMessage.res(R.string.msg_unassociate_started, tag.eslId)
+    fun unassociateSelected(tag: TagRecord) = launchTask(tag.bleAddr) {
+        require(selectedTag == tag)
+        repo.rpc.unassociateTag(tag)
     }
 
     fun setImageSlot(imageIndex: Int) {
@@ -418,7 +423,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         _badgeEdit.value = BadgeEditState(slotIndex = _badgeEdit.value.slotIndex)
     }
 
-    fun uploadBadgeToAp() = launchBusy(R.string.busy_badge_ap) {
+    fun uploadBadgeToAp() = launchTask(appContext.getString(R.string.busy_badge_ap)) {
         if (!supportsApBadgeImage) {
             throw IllegalStateException(appContext.getString(R.string.badge_err_unsupported_ap))
         }
@@ -485,7 +490,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         uploadFrameAndTransfer(tag, bytes, state.imageIndex)
     }
 
-    private suspend fun uploadFrameAndTransfer(tag: TagRecord, bytes: ByteArray, imageIndex: Int) {
+    private suspend fun uploadFrameAndTransfer(tag: TagRecord, bytes: ByteArray, imageIndex: Int): TaskRecord {
         val slot = imageIndex.coerceIn(0, ImageUploadIds.MAX_IMAGE_INDEX)
         val imageId = ImageUploadIds.customImageId(slot).toLong()
         val checksum = BinaryImageEncoder.crc32Hex(bytes)
@@ -502,7 +507,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             chunkSize = maxChunk,
         )
         // Same image_index for diagnostics; AP OTS slot comes from upload_image_end store.
-        repo.rpc.transferImageToTag(tag.eslId, tag.groupId, imageId, slot)
+        return repo.rpc.transferImageToTag(tag.eslId, tag.groupId, imageId, slot)
     }
 
     private fun recomposeFromSource() {
@@ -556,7 +561,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         _imageEdit.value = _imageEdit.value.copy(preview = null, raw = null)
     }
 
-    private fun runOnSelected(block: suspend (TagRecord) -> Unit) {
+    private fun runOnSelected(block: suspend (TagRecord) -> TaskRecord) {
         if (_selectedTarget.value is ControlTarget.Ap) {
             _message.value = UiMessage.res(R.string.msg_ap_not_a_tag, isError = true)
             return
@@ -566,14 +571,14 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             _message.value = UiMessage.res(R.string.msg_select_tag, isError = true)
             return
         }
-        launchBusyLabel(tag.bleAddr) { block(tag) }
+        launchTask(tag.bleAddr) { block(tag) }
     }
 
     /**
      * display_image / refresh_display: AP → 254; selected Tag → unicast;
      * group → only 255. Group display does not require an online Tag.
      */
-    private fun runOnDisplayTarget(block: suspend (eslId: Int, groupId: Int, label: String) -> Unit) {
+    private fun runOnDisplayTarget(block: suspend (eslId: Int, groupId: Int, label: String) -> TaskRecord) {
         when (
             val resolved = ControlTargetResolver.resolveDisplay(
                 _selectedTarget.value,
@@ -585,7 +590,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 _message.value = UiMessage.res(R.string.msg_select_tag, isError = true)
             }
             is ControlResolveResult.Ok -> {
-                launchBusyLabel(dispatchLabel(resolved.eslId, resolved.groupId)) {
+                launchTask(dispatchLabel(resolved.eslId, resolved.groupId)) {
                     block(resolved.eslId, resolved.groupId, dispatchLabel(resolved.eslId, resolved.groupId))
                 }
             }
@@ -596,7 +601,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
      * Ping / LED honor [controlScope] for real Tags only.
      * Group still requires an online peer. AP is not a PAwR target.
      */
-    private fun runOnPawrTarget(block: suspend (eslId: Int, groupId: Int, label: String) -> Unit) {
+    private fun runOnPawrTarget(block: suspend (eslId: Int, groupId: Int, label: String) -> TaskRecord) {
         when (
             val resolved = ControlTargetResolver.resolveTagPawr(
                 _selectedTarget.value,
@@ -619,7 +624,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             }
             is ControlResolveResult.Ok -> {
                 val label = dispatchLabel(resolved.eslId, resolved.groupId)
-                launchBusyLabel(label) {
+                launchTask(label) {
                     block(resolved.eslId, resolved.groupId, label)
                 }
             }
@@ -634,28 +639,75 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    private fun launchBusy(labelRes: Int, vararg labelArgs: Any, block: suspend () -> Unit) {
-        val label = appContext.getString(labelRes, *labelArgs)
-        launchBusyLabel(label, block)
+    private fun launchTask(label: String, send: suspend () -> TaskRecord) = launchBusyLabel(label) {
+        awaitTaskMessage(label, send())
     }
 
-    private fun launchBusyLabel(label: String, block: suspend () -> Unit) {
+    private suspend fun awaitTaskMessage(label: String, task: TaskRecord): UiMessage {
+        val result = repo.rpc.awaitResult(task)
+        return when {
+            result.status == TaskStatus.Cancelled ->
+                UiMessage.res(R.string.msg_task_disconnected, label, isError = true)
+            result.status == TaskStatus.Timeout ->
+                UiMessage.res(R.string.msg_task_timeout, label, isError = true)
+            result.status != TaskStatus.Ok -> {
+                val message = when (result.kind) {
+                    TaskKind.Reprovision -> R.string.msg_reprovision_failed
+                    TaskKind.Provision -> R.string.msg_provision_failed
+                    else -> R.string.msg_task_failed
+                }
+                UiMessage.res(message, label, result.detail.ifBlank { "error" }, isError = true)
+            }
+            result.kind == TaskKind.Reprovision -> UiMessage.res(R.string.msg_reprovision_complete, label)
+            result.kind == TaskKind.Provision ->
+                UiMessage.res(R.string.msg_provision_complete, label, result.tagGroupId!!, result.tagEslId!!)
+            result.tagEslId == ESL_GROUP_BROADCAST_ID && result.apDisplayed == false &&
+                (result.kind == TaskKind.DisplayImage || result.kind == TaskKind.RefreshDisplay) ->
+                UiMessage.res(R.string.msg_ap_slot_skipped)
+            result.tagEslId == ESL_GROUP_BROADCAST_ID -> UiMessage.res(R.string.msg_group_submitted, label)
+            else -> UiMessage.res(R.string.msg_done, label)
+        }
+    }
+
+    // Only operations that complete in the request itself get the generic success message.
+    private fun launchBusy(
+        labelRes: Int, vararg labelArgs: Any, allowWhileWaiting: Boolean = false, block: suspend () -> Unit,
+    ) {
+        val label = appContext.getString(labelRes, *labelArgs)
+        launchBusyLabel(label, allowWhileWaiting) {
+            block()
+            UiMessage.res(R.string.msg_done, label)
+        }
+    }
+
+    private fun launchBusyLabel(
+        label: String, allowWhileWaiting: Boolean = false, block: suspend () -> UiMessage,
+    ) {
         viewModelScope.launch {
-            if (_busy.value) {
+            val ownsBusy = !_busy.value
+            val observing = allowWhileWaiting && tasks.value.any { it.inFlight && it.command != null }
+            if (!ownsBusy && !observing) {
                 _message.value = UiMessage.res(R.string.msg_busy, label, isError = true)
                 return@launch
             }
-            _busy.value = true
+            if (ownsBusy) {
+                _busy.value = true
+                _message.value = null
+            }
             try {
-                block()
-                _message.value = UiMessage.res(R.string.msg_done, label)
+                val message = block()
+                if (ownsBusy) _message.value = message
             } catch (t: Throwable) {
                 if (t is kotlinx.coroutines.CancellationException) throw t
-                _message.value = UiMessage.raw(t.message ?: t::class.java.simpleName, isError = true)
-            } finally {
-                withContext(NonCancellable) {
-                    _busy.value = false
+                _message.value = when {
+                    t is EslRpcException && t.code == EslErrors.TIMEOUT ->
+                        UiMessage.res(R.string.msg_task_timeout, label, isError = true)
+                    t is EslRpcException && t.code == EslErrors.NOT_CONNECTED ->
+                        UiMessage.res(R.string.msg_task_disconnected, label, isError = true)
+                    else -> UiMessage.raw(t.message ?: t::class.java.simpleName, isError = true)
                 }
+            } finally {
+                if (ownsBusy) _busy.value = false
             }
         }
     }

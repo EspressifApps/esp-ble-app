@@ -6,6 +6,7 @@ object EslCommands {
     const val SCAN_START = "scan_start"
     const val SCAN_STOP = "scan_stop"
     const val PROVISION_TAG = "provision_tag"
+    const val REPROVISION_TAG = "reprovision_tag"
     const val CANCEL_PROVISION = "cancel_provision"
     const val UNASSOCIATE = "unassociate"
     const val PING = "ping"
@@ -34,7 +35,9 @@ object EslEvents {
     const val BADGE_TRANSFER_PROGRESS = "badge_transfer_progress"
     const val LOG = "log"
     const val AP_STATUS_CHANGED = "ap_status_changed"
+    const val PROVISION_PROGRESS = "provision_progress"
     const val PROVISION_FAILED = "provision_failed"
+    const val PROVISION_COMPLETE = "provision_complete"
     const val RECOVERY_SUMMARY_CHANGED = "recovery_summary_changed"
     const val TAG_RECOVERY_CHANGED = "tag_recovery_changed"
 }

@@ -47,7 +47,7 @@ Phone rules:
 | Envelope version `v` | `1` |
 | Single-flight | one pending non-empty `id` at a time; else `busy` |
 | Sync ACK timeout (phone) | 5 s |
-| Async command_result timeout | 30 s after `accepted` |
+| Phone wait for a final result | PAwR 270 s, unassociation 130 s, provisioning and reprovisioning 480 s, image transfer 660 s. A matching result ends the wait immediately. |
 | `id` format | UUID string or `req-<monotonic>` |
 | Tag address in UI | `ble_addr` as lowercase `aa:bb:cc:dd:ee:ff` |
 | Default encryption | plaintext NUS for DevKit; SC later |
@@ -117,6 +117,7 @@ Response `data`:
     "transfer_badge_image_to_tag",
     "list_badge_images",
     "unassociate",
+    "reprovision_tag",
     "cancel_provision",
     "recovery-v1",
     "list-tags-pagination",
@@ -256,7 +257,7 @@ PAwR cmds (`ping`, `led_control`, `display_image`, `refresh_display`):
 
 ### `cmd=cancel_provision`
 
-Only cancels `PREPARED` records with no bond; releases the slot. Cannot delete ACTIVE/BONDED records. There is **no** `transfer_ownership` command.
+Cancels an incomplete provision (`prepared`, `bonded` or `configured`), deletes the peer bond on the AP and releases the slot and IDs. The AP rejects active records and running reprovision requests. To keep the IDs, retry `reprovision_tag` when `reprovision_state=retry`.
 
 ### Events
 
@@ -315,19 +316,42 @@ Request:
 - `esl_id` / `group_id` optional on the wire; AP auto-allocates next free `esl_id` when omitted.
 - **APP UX (cluster LED demo):** tapping Provision on a scan result **must** pick a fixed Group from **0 / 1 / 2 / 3** (no free-form input). The chosen value is always sent as `group_id`.
 
-Sync: `{"status":"accepted","esl_id":1,"group_id":0}`
-
-Async events:
+The AP acknowledges the request and assigns IDs. The task remains in progress. APs with stage reporting include `provision_stage` in the acknowledgement and in the active transaction's `list_tags` record.
 
 ```json
-{"event":"tag_state_changed","ble_addr":"aa:bb:cc:dd:ee:ff","esl_id":1,"group_id":0,"state":"synchronized"}
+{"status":"accepted","esl_id":1,"group_id":0,"provision_stage":"connecting"}
 ```
 
-On failure:
+Both provisioning paths use the following events with the original command name. Stages are `connecting`, `retrying`, `configuring` and `synchronizing` (waiting for PAST). Each transaction ends in either completion or failure.
 
 ```json
-{"event":"provision_failed","ble_addr":"aa:bb:cc:dd:ee:ff","reason":"connect_timeout"}
+{"event":"provision_progress","cmd":"provision_tag","ble_addr":"aa:bb:cc:dd:ee:ff","esl_id":1,"group_id":0,"stage":"synchronizing"}
+{"event":"provision_complete","cmd":"provision_tag","ble_addr":"aa:bb:cc:dd:ee:ff","esl_id":1,"group_id":0}
+{"event":"provision_failed","cmd":"provision_tag","ble_addr":"aa:bb:cc:dd:ee:ff","esl_id":1,"group_id":0,"reason":"connect timeout"}
 ```
+
+On disconnect, the app clears the selected Tag and inventory. It enables Tag operations once it has received the new AP's full list. If an event arrives before the acknowledgement, the app waits for the assigned IDs before applying it. A matching completion or failure clears the running stage immediately, even if refreshing the list fails.
+
+For an idle, incomplete initial provision (`prepared`, `bonded` or `configured`, with no `reprovision_state` or `provision_stage`), retry `provision_tag` with the original address and address type in `tag`, and the reserved `group_id` and `esl_id` at the same level as `tag`. If the AP advertises `cancel_provision`, the user can also confirm removal to release the reservation.
+
+Match the command, BLE address, group and ESL ID. The AP reports success after synchronization and inventory persistence. Refresh the list after reconnecting. If the final notification is lost, the app can confirm success from an active, online and synchronized record for the same target. Older APs may omit stage reporting and the command on initial provisioning events. Legacy failures may contain only the BLE address and reason.
+
+### `cmd=reprovision_tag`
+
+Enable this action only when `hello.capabilities` includes `reprovision_tag`. The initial request requires an active record with `product_state=quarantined` and `quarantine_reason=tag_unassociated`. Copy all four identity fields from the record. The AP rejects mismatches.
+
+```json
+{"cmd":"reprovision_tag","tag":{"ble_addr":"aa:bb:cc:dd:ee:ff","addr_type":0,"group_id":2,"esl_id":7}}
+```
+
+The reply `{"status":"accepted","esl_id":7,"group_id":2}` acknowledges the request. The AP signals completion after synchronization and a successful save. On failure it includes a reason.
+
+```jsonl
+{"event":"provision_complete","cmd":"reprovision_tag","ble_addr":"aa:bb:cc:dd:ee:ff","esl_id":7,"group_id":2}
+{"event":"provision_failed","cmd":"reprovision_tag","ble_addr":"aa:bb:cc:dd:ee:ff","esl_id":7,"group_id":2,"reason":"connect timeout"}
+```
+
+After reconnecting, read `list_tags`. Wait while `reprovision_state` is `running`. When it is `retry`, repeat the same request to reuse the new keys and original IDs. Otherwise the field is `null`. Use `cancel_provision` on a retryable record only to discard its reservation. Offline status alone does not allow reprovisioning. On older APs, unassociate and scan again. IDs may change.
 
 ### `cmd=ping` (ESL, inside `op=esl`)
 
@@ -498,6 +522,8 @@ per 16-bit pixel (`low byte`, then the byte containing the red high bits). CRC32
 
 ### `cmd=unassociate`
 
+For a `quarantined` record with reason `tag_unassociated`, the AP clears the local association and releases the IDs. Use `reprovision_tag` to keep them. The ECP flow below applies to associated tags.
+
 Request:
 
 ```json
@@ -523,7 +549,8 @@ Schema TBD when firmware APIs exposed through gateway.
 |-------|------|
 | `scan_result` | discovery |
 | `tag_state_changed` | lifecycle |
-| `command_result` | PAwR cmd done / timeout |
+| `command_result` | Match the command and both target IDs for controls, image transfer and unassociation |
+| `provision_progress` / `provision_complete` / `provision_failed` | Provision or reprovision stage, completion or failure |
 | `image_transfer_progress` | OTS |
 | `image_uploaded` | upload session complete |
 | `log` | diagnostic line |

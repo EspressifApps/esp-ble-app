@@ -11,25 +11,27 @@ import com.espressif.espbleapp.data.TaskRecord
 import com.espressif.espbleapp.data.TaskStatus
 import com.espressif.espbleapp.transport.ApConnectionState
 import com.espressif.espbleapp.transport.ApTransport
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.TimeoutCancellationException
-import kotlinx.coroutines.async
-import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
@@ -39,12 +41,8 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
 import java.util.UUID
-import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicLong
-import kotlin.coroutines.Continuation
-import kotlin.coroutines.resume
-import kotlin.coroutines.resumeWithException
-import kotlin.coroutines.suspendCoroutine
+
 class EslRpcException(val code: String, message: String) : Exception(message)
 
 class EslRpcClient(
@@ -52,18 +50,17 @@ class EslRpcClient(
     private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.Default),
 ) {
     private val flightMutex = Mutex()
-    private var pendingId: String? = null
-    private var pendingCont: Continuation<IncomingMessage.RpcResponse>? = null
+    private val listMutex = Mutex()
+    // Serialize publishing snapshots with disconnects, provision ACKs and unsolicited events.
+    // Never hold this lock across a transport call.
+    private val stateLock = Any()
+    @Volatile private var session = 0L
+    private var provisionRevision = 0L
+    private val earlyProvisionEvents = mutableListOf<IncomingMessage.Event>()
+    private val _inventorySession = MutableStateFlow<Long?>(null)
+    @Volatile
+    private var pending: Pair<String, CompletableDeferred<IncomingMessage.RpcResponse>>? = null
     private val seq = AtomicLong(1)
-
-    private class CommandWaiter(
-        val cmd: String,
-        val eslId: Int,
-        val result: CompletableDeferred<String>,
-    )
-
-    /** Resolved on the transport collector thread, registered on the caller's. */
-    private val commandWaiters = CopyOnWriteArrayList<CommandWaiter>()
 
     private val _hello = MutableStateFlow<HelloInfo?>(null)
     private val _apStatus = MutableStateFlow(ApStatus())
@@ -77,6 +74,7 @@ class EslRpcClient(
     val helloInfo: StateFlow<HelloInfo?> = _hello.asStateFlow()
     val apStatus: StateFlow<ApStatus> = _apStatus.asStateFlow()
     val tags: StateFlow<List<TagRecord>> = _tags.asStateFlow()
+    val inventorySession: StateFlow<Long?> = _inventorySession.asStateFlow()
     val scannedTags: StateFlow<List<ScannedTag>> = _scannedTags.asStateFlow()
     val selectedIndex: StateFlow<Int> = _selectedIndex.asStateFlow()
     val tasks: StateFlow<List<TaskRecord>> = _tasks.asStateFlow()
@@ -95,19 +93,34 @@ class EslRpcClient(
             }
         }
         connectionJob = scope.launch {
-            var wasReady = false
+            var initialization: Job? = null
             transport.connectionState.collect { state ->
-                if (state == ApConnectionState.Ready && !wasReady) {
-                    wasReady = true
-                    launch { onTransportReady() }
-                } else if (state != ApConnectionState.Ready) {
-                    wasReady = false
-                    if (state == ApConnectionState.Disconnected || state == ApConnectionState.Idle) {
-                        clearScannedTags()
-                        _hello.value = null
-                    }
+                if (state == ApConnectionState.Ready) {
+                    initialization = launch { onTransportReady() }
+                } else if (initialization != null) {
+                    initialization?.cancel()
+                    initialization = null
+                    clearSession("disconnected")
                 }
             }
+        }
+    }
+
+    private fun clearSession(reason: String) = synchronized(stateLock) {
+        session++
+        _inventorySession.value = null
+        _tags.value = emptyList()
+        _selectedIndex.value = 0
+        _apStatus.value = ApStatus()
+        _hello.value = null
+        clearScannedTags()
+        earlyProvisionEvents.clear()
+        clearPending(EslRpcException(EslErrors.NOT_CONNECTED, reason))
+    }
+
+    private fun requireSession(expected: Long) {
+        if (session != expected || connectionState.value != ApConnectionState.Ready) {
+            throw EslRpcException(EslErrors.NOT_CONNECTED, "disconnected")
         }
     }
 
@@ -128,7 +141,7 @@ class EslRpcClient(
         collectorJob = null
         connectionJob?.cancel()
         connectionJob = null
-        clearPending(EslRpcException(EslErrors.NOT_CONNECTED, "stopped"))
+        clearSession("stopped")
     }
 
     private fun clearScannedTags() {
@@ -147,6 +160,7 @@ class EslRpcClient(
         client: String = "esl_ap_controller",
         clientVer: String = "0.1.0",
     ): HelloInfo {
+        val current = session
         val data = request(
             op = "hello",
             data = buildJsonObject {
@@ -165,7 +179,10 @@ class EslRpcClient(
                 ?.mapNotNull { it.jsonPrimitive.contentOrNull }
                 .orEmpty(),
         )
-        _hello.value = info
+        synchronized(stateLock) {
+            requireSession(current)
+            _hello.value = info
+        }
         return info
     }
 
@@ -173,6 +190,7 @@ class EslRpcClient(
         request(op = "ping", data = buildJsonObject { put("nonce", nonce) })
 
     suspend fun getApStatus(): ApStatus {
+        val current = session
         val data = esl(EslCommands.GET_AP_STATUS)
         val orphans = data["orphan_bonds"]?.jsonArray.orEmpty().mapNotNull { el ->
             val o = el.jsonObject
@@ -206,17 +224,25 @@ class EslRpcClient(
             recommendedAction = data["recommended_action"]?.jsonPrimitive?.contentOrNull,
             orphanBonds = orphans,
         )
-        _apStatus.value = status
-        _selectedIndex.value = status.selectedIndex
+        synchronized(stateLock) {
+            requireSession(current)
+            _apStatus.value = status
+            _selectedIndex.value = status.selectedIndex
+        }
         return status
     }
 
-    suspend fun listTags(): List<TagRecord> {
+    suspend fun listTags(): List<TagRecord> = listMutex.withLock {
+        val current = session
+        val revision = synchronized(stateLock) { provisionRevision }
+        // Only reconcile requests already accepted before this snapshot started.
+        val accepted = _tasks.value.filter { it.isProvision && it.inFlight && it.status != TaskStatus.Pending }
         val paginate = _hello.value?.capabilities?.contains("list-tags-pagination") == true
         val all = mutableListOf<TagRecord>()
         var offset = 0
         var selected = 0
         do {
+            requireSession(current)
             val data = if (paginate) {
                 esl(EslCommands.LIST_TAGS) {
                     put("offset", JsonPrimitive(offset))
@@ -240,73 +266,154 @@ class EslRpcClient(
             }
             offset = next
         } while (true)
-        _selectedIndex.value = selected
-        _tags.value = all
-        return all
+        synchronized(stateLock) {
+            requireSession(current)
+            // A terminal event already cleared the stage and queued a newer snapshot.
+            if (revision != provisionRevision) return@withLock _tags.value
+            _selectedIndex.value = selected
+            _tags.value = all
+            _inventorySession.value = current
+            reconcileProvisionTasks(accepted, all)
+        }
+        all
     }
 
-    suspend fun cancelProvision(eslId: Int, groupId: Int): JsonObject =
-        esl(EslCommands.CANCEL_PROVISION) {
-            put("tag", EspJsonlRpc.tagSelector(eslId, groupId))
+    private fun reconcileProvisionTasks(accepted: List<TaskRecord>, all: List<TagRecord>) {
+        for (task in accepted) {
+            val tag = all.find { task.provisioning(it) } ?: continue
+            val stage = tag.provisionStage
+            updateTask(task.id) {
+                // Never let a list that started before a newer event roll its state back.
+                when {
+                    it != task -> it
+                    stage != null -> it.copy(status = TaskStatus.Running, detail = stage)
+                    tag.reprovisionState == "running" -> it
+                    tag.canRetryReprovision -> it.copy(status = TaskStatus.Error, detail = "incomplete")
+                    tag.valid && tag.isControllable && (tag.timeSynced || tag.state == "synchronized") &&
+                        tag.provisionPhase in listOf("active", "unknown") ->
+                        it.copy(status = TaskStatus.Ok, detail = "synchronized")
+                    else -> it
+                }
+            }
         }
+    }
 
+    suspend fun cancelProvision(tag: TagRecord): JsonObject {
+        require(_hello.value?.supportsCancelProvision == true)
+        require(tag.canRetryProvision || tag.canRetryReprovision)
+        return esl(EslCommands.CANCEL_PROVISION, tag) {
+            put("tag", EspJsonlRpc.tagSelector(tag.eslId, tag.groupId))
+        }
+    }
+
+    // scan_start/stop complete the GAP operation before replying. They have no command_result.
     suspend fun scanStart(): TaskRecord {
         clearScannedTags()
-        val task = createTask(TaskKind.Scan, "Scan start")
-        esl(EslCommands.SCAN_START)
-        return updateTask(task.id) { it.copy(status = TaskStatus.Accepted, detail = "accepted") }
+        return scanCommand(EslCommands.SCAN_START, "Scan start")
     }
 
-    suspend fun scanStop(): TaskRecord {
-        val task = createTask(TaskKind.Scan, "Scan stop")
-        esl(EslCommands.SCAN_STOP)
+    suspend fun scanStop(): TaskRecord = scanCommand(EslCommands.SCAN_STOP, "Scan stop")
+
+    private suspend fun scanCommand(cmd: String, label: String): TaskRecord {
+        val task = createTask(TaskKind.Scan, label)
+        val data = sendTask(task, cmd) {}
+        val result = updateTask(task.id) {
+            if (it.inFlight) it.copy(status = TaskStatus.Ok, detail = data.string("status")) else it
+        }
         getApStatus()
-        return updateTask(task.id) { it.copy(status = TaskStatus.Accepted, detail = "stopped") }
+        return result
     }
 
-    data class ProvisionResult(val eslId: Int, val groupId: Int)
+    suspend fun retryProvision(tag: TagRecord): TaskRecord {
+        require(tag.canRetryProvision)
+        return startProvision(tag.bleAddr, tag.addrType, tag.eslId, tag.groupId, reprovision = false, target = tag)
+    }
+
+    suspend fun reprovisionTag(tag: TagRecord): TaskRecord {
+        if (_hello.value?.supportsReprovision != true) {
+            throw EslRpcException(EslErrors.UNSUPPORTED_CMD, "reprovision_tag")
+        }
+        if (tag.reprovisionState == "running") throw EslRpcException(EslErrors.BUSY, "reprovision in progress")
+        require(tag.canReprovision && tag.eslId in 0..254 && tag.groupId in 0..127)
+        return startProvision(tag.bleAddr, tag.addrType, tag.eslId, tag.groupId, reprovision = true, target = tag)
+    }
 
     suspend fun provisionTag(
         bleAddr: String,
         addrType: Int = 0,
         eslId: Int? = null,
         groupId: Int? = null,
-    ): ProvisionResult {
-        val task = createTask(TaskKind.Other, "Provision $bleAddr")
-        val data = esl(EslCommands.PROVISION_TAG) {
-            put(
-                "tag",
-                buildJsonObject {
+    ): TaskRecord = startProvision(bleAddr, addrType, eslId, groupId, reprovision = false)
+
+    private suspend fun startProvision(
+        bleAddr: String, addrType: Int, eslId: Int?, groupId: Int?, reprovision: Boolean,
+        target: TagRecord? = null,
+    ): TaskRecord {
+        require(bleAddr.isNotBlank())
+        val cmd = if (reprovision) EslCommands.REPROVISION_TAG else EslCommands.PROVISION_TAG
+        val kind = if (reprovision) TaskKind.Reprovision else TaskKind.Provision
+        val task = synchronized(stateLock) {
+            if (_tasks.value.any { it.isProvision && it.inFlight } || _tags.value.any { it.provisioning }) {
+                throw EslRpcException(EslErrors.BUSY, "provision in progress")
+            }
+            earlyProvisionEvents.clear()
+            createTask(kind, "$kind $bleAddr", eslId, groupId, bleAddr, cmd)
+        }
+        try {
+            val data = esl(cmd, target) {
+                put("tag", buildJsonObject {
                     put("ble_addr", bleAddr)
                     put("addr_type", addrType)
-                },
-            )
-            if (eslId != null) put("esl_id", JsonPrimitive(eslId))
-            if (groupId != null) put("group_id", JsonPrimitive(groupId))
+                    if (reprovision) {
+                        put("esl_id", eslId)
+                        put("group_id", groupId)
+                    }
+                })
+                if (!reprovision) {
+                    if (eslId != null) put("esl_id", JsonPrimitive(eslId))
+                    if (groupId != null) put("group_id", JsonPrimitive(groupId))
+                }
+            }
+            val id = data.int("esl_id", -1)
+            val group = data.int("group_id", -1)
+            check(data.string("status") == "accepted" && id in 0..254 && group in 0..127 &&
+                (eslId == null || eslId == id) && (groupId == null || groupId == group)) {
+                "Invalid provision acknowledgement"
+            }
+            return synchronized(stateLock) {
+                val result = updateTask(task.id) {
+                    if (it.status != TaskStatus.Pending) it else it.copy(
+                        tagEslId = id, tagGroupId = group,
+                        status = TaskStatus.Accepted, detail = data.string("provision_stage"),
+                    )
+                }
+                if (!result.inFlight) return@synchronized result
+                // Only the ACK identifies the allocated IDs. Replay in arrival order.
+                earlyProvisionEvents.forEach { handleProvisionEvent(it) }
+                earlyProvisionEvents.clear()
+                _tasks.value.first { it.id == task.id }
+            }
+        } catch (t: Throwable) {
+            synchronized(stateLock) {
+                if (_tasks.value.any { it.id == task.id && it.inFlight }) earlyProvisionEvents.clear()
+                failTask(task, t)
+            }
+            refreshProvisionStatus()
+            throw t
         }
-        val assignedEslId = data.int("esl_id", eslId ?: 0)
-        val assignedGroupId = data.int("group_id", groupId ?: 0)
-        updateTask(task.id) {
-            it.copy(
-                status = TaskStatus.Accepted,
-                detail = "esl_id=$assignedEslId",
-                tagEslId = assignedEslId,
-                tagGroupId = assignedGroupId,
-            )
-        }
-        return ProvisionResult(assignedEslId, assignedGroupId)
     }
 
     suspend fun pingTag(eslId: Int, groupId: Int): TaskRecord =
         acceptedCommand(TaskKind.Ping, "Ping tag $eslId", EslCommands.PING, eslId, groupId)
 
-    suspend fun unassociateTag(eslId: Int, groupId: Int): TaskRecord =
+    suspend fun unassociateTag(tag: TagRecord): TaskRecord =
         acceptedCommand(
             kind = TaskKind.Unassociate,
-            label = "Unassociate tag $eslId",
+            label = "Unassociate tag ${tag.eslId}",
             cmd = EslCommands.UNASSOCIATE,
-            eslId = eslId,
-            groupId = groupId,
+            eslId = tag.eslId,
+            groupId = tag.groupId,
+            target = tag,
         )
 
     suspend fun ledControl(
@@ -365,51 +472,41 @@ class EslRpcClient(
             put("image_index", JsonPrimitive(imageIndex))
         }
 
-    /**
-     * Send display_image and suspend until the AP reports command_result for the
-     * same tag. The AP runs a single PAwR command at a time and answers
-     * overlapping ones with "busy", so batch callers must chain on completion
-     * rather than on the "accepted" reply. Returns the reported status.
-     */
+    /** Wait on the durable task state so even a result delivered during send is observed. */
+    suspend fun awaitResult(task: TaskRecord, timeoutMs: Long = resultTimeout(task.kind)): TaskRecord {
+        val completed = withTimeoutOrNull(timeoutMs) {
+            tasks.first { list -> list.any { it.id == task.id && !it.inFlight } }.first { it.id == task.id }
+        }
+        if (completed != null) return completed
+        if (task.isProvision && connectionState.value == ApConnectionState.Ready) {
+            // Recover a dropped final notification from the AP's committed inventory.
+            withTimeoutOrNull(10_000L) {
+                try {
+                    listTags()
+                } catch (e: Exception) {
+                    if (e is CancellationException) throw e
+                    appendLog("W", "provision confirmation: ${e.message}")
+                }
+            }
+        }
+        return updateTask(task.id) {
+            if (it.inFlight) it.copy(status = TaskStatus.Timeout, detail = "no result") else it
+        }
+    }
+
     suspend fun displayImageAwait(
         eslId: Int,
         groupId: Int,
         displayIndex: Int = 0,
         imageIndex: Int = 0,
         timeoutMs: Long = COMMAND_RESULT_TIMEOUT_MS,
-    ): String =
-        awaitCommandResult(EslCommands.DISPLAY_IMAGE, eslId, timeoutMs) {
-            displayImage(eslId, groupId, displayIndex, imageIndex)
-        }
-
-    /**
-     * Register the waiter before [send] runs so a command_result that arrives
-     * while the accept reply is still in flight cannot be missed.
-     */
-    private suspend fun awaitCommandResult(
-        cmd: String,
-        eslId: Int,
-        timeoutMs: Long,
-        send: suspend () -> Unit,
     ): String {
-        val waiter = CommandWaiter(cmd, eslId, CompletableDeferred())
-        commandWaiters.add(waiter)
-        try {
-            send()
-            return withTimeout(timeoutMs) { waiter.result.await() }
-        } catch (_: TimeoutCancellationException) {
-            throw EslRpcException(EslErrors.TIMEOUT, "no command_result for $cmd esl_id=$eslId")
-        } finally {
-            commandWaiters.remove(waiter)
+        val result = awaitResult(displayImage(eslId, groupId, displayIndex, imageIndex), timeoutMs)
+        if (result.status == TaskStatus.Cancelled) throw EslRpcException(EslErrors.NOT_CONNECTED, result.detail)
+        if (result.status == TaskStatus.Timeout && result.detail == "no result") {
+            throw EslRpcException(EslErrors.TIMEOUT, "no command_result for display_image esl_id=$eslId")
         }
-    }
-
-    private fun completeCommandWaiters(cmd: String, eslId: Int?, status: String) {
-        for (waiter in commandWaiters) {
-            if (waiter.cmd == cmd && (eslId == null || waiter.eslId == eslId)) {
-                waiter.result.complete(status)
-            }
-        }
+        return result.status.name.lowercase()
     }
 
     suspend fun refreshDisplay(eslId: Int, groupId: Int, displayIndex: Int = 0): TaskRecord =
@@ -574,14 +671,40 @@ class EslRpcClient(
         cmd: String,
         eslId: Int,
         groupId: Int,
+        target: TagRecord? = null,
         extra: MutableMap<String, kotlinx.serialization.json.JsonElement>.() -> Unit = {},
     ): TaskRecord {
-        val task = createTask(kind, label, eslId, groupId)
-        esl(cmd) {
+        val task = createTask(kind, label, eslId, groupId, command = cmd)
+        sendTask(task, cmd, target) {
             put("tag", EspJsonlRpc.tagSelector(eslId, groupId))
             extra()
         }
-        return updateTask(task.id) { it.copy(status = TaskStatus.Accepted, detail = "accepted") }
+        return updateTask(task.id) {
+            if (it.status == TaskStatus.Pending) it.copy(status = TaskStatus.Accepted, detail = "accepted") else it
+        }
+    }
+
+    private suspend fun sendTask(
+        task: TaskRecord,
+        cmd: String,
+        target: TagRecord? = null,
+        builder: MutableMap<String, kotlinx.serialization.json.JsonElement>.() -> Unit,
+    ): JsonObject = try {
+        esl(cmd, target, builder)
+    } catch (t: Throwable) {
+        failTask(task, t)
+        throw t
+    }
+
+    private fun failTask(task: TaskRecord, cause: Throwable) {
+        val status = when {
+            cause is CancellationException -> TaskStatus.Cancelled
+            cause is EslRpcException && cause.code == EslErrors.TIMEOUT -> TaskStatus.Timeout
+            else -> TaskStatus.Error
+        }
+        updateTask(task.id) {
+            if (it.inFlight) it.copy(status = status, detail = cause.message.orEmpty()) else it
+        }
     }
 
     private suspend fun sendUploadPayload(
@@ -607,50 +730,54 @@ class EslRpcClient(
 
     private suspend fun esl(
         cmd: String,
+        target: TagRecord? = null,
         builder: MutableMap<String, kotlinx.serialization.json.JsonElement>.() -> Unit = {},
     ): JsonObject {
         val map = mutableMapOf<String, kotlinx.serialization.json.JsonElement>(
             "cmd" to JsonPrimitive(cmd),
         )
         map.builder()
-        return request(op = "esl", data = JsonObject(map))
+        return request(op = "esl", data = JsonObject(map), target = target)
     }
 
     private suspend fun request(
         op: String,
         data: JsonObject,
         timeoutMs: Long = 5_000,
+        target: TagRecord? = null,
     ): JsonObject {
+        val current = session
         val id = "req-${seq.getAndIncrement()}"
         val req = RpcRequest(id = id, op = op, data = data)
         val response: IncomingMessage.RpcResponse = flightMutex.withLock {
-            if (pendingId != null) {
-                throw EslRpcException(EslErrors.BUSY, "single-flight busy")
-            }
+            // Register before sending. A fast AP can reply synchronously, and
+            // a disconnect during the write must not block the next hello.
+            val waiter = CompletableDeferred<IncomingMessage.RpcResponse>()
+            pending = id to waiter
             try {
                 withTimeout(timeoutMs) {
-                    coroutineScope {
-                        val waiter = async {
-                            suspendCoroutine<IncomingMessage.RpcResponse> { cont ->
-                                pendingId = id
-                                pendingCont = cont
-                            }
+                    appendLog("D", "rpc send op=$op id=$id")
+                    withContext(Dispatchers.Main.immediate) {
+                        requireSession(current)
+                        val cmd = data.string("cmd")
+                        if (op == "esl" && cmd != EslCommands.GET_AP_STATUS && cmd != EslCommands.LIST_TAGS &&
+                            _inventorySession.value != current
+                        ) throw EslRpcException(EslErrors.NOT_READY, "Refresh the Tag list first")
+                        // ID-only commands must still refer to the record the user confirmed.
+                        if (target != null && (target !in _tags.value || target.provisioning)) {
+                            throw EslRpcException(EslErrors.TAG_NOT_FOUND, "Tag changed, refresh and try again")
                         }
-                        appendLog("D", "rpc send op=$op id=$id")
-                        try {
-                            withContext(Dispatchers.Main.immediate) {
-                                transport.sendLine(req.toJsonLine())
-                            }
-                        } catch (t: Throwable) {
-                            clearPending(t)
-                            throw t
-                        }
-                        waiter.await()
+                        if (target != null && (cmd == EslCommands.UNASSOCIATE || cmd == EslCommands.CANCEL_PROVISION) &&
+                            _tasks.value.any { it.provisioning(target) }
+                        ) throw EslRpcException(EslErrors.BUSY, "provision in progress")
+                        transport.sendLine(req.toJsonLine())
                     }
+                    waiter.await()
                 }
             } catch (_: TimeoutCancellationException) {
-                clearPending(EslRpcException(EslErrors.TIMEOUT, "sync timeout"))
                 throw EslRpcException(EslErrors.TIMEOUT, "sync timeout for $id")
+            } finally {
+                pending = null
             }
         }
         appendLog("D", "rpc ok op=$op id=$id")
@@ -669,12 +796,9 @@ class EslRpcClient(
         }
         when (msg) {
             is IncomingMessage.RpcResponse -> {
-                val cont = pendingCont
-                if (pendingId == msg.id && cont != null) {
-                    pendingId = null
-                    pendingCont = null
+                val current = pending
+                if (current != null && current.first == msg.id && current.second.complete(msg)) {
                     appendLog("D", "rpc rx id=${msg.id} ok=${msg.ok}")
-                    cont.resume(msg)
                 } else {
                     appendLog("W", "unmatched rpc response id=${msg.id}")
                 }
@@ -696,27 +820,22 @@ class EslRpcClient(
             EslEvents.COMMAND_RESULT -> {
                 val cmd = event.raw.string("cmd")
                 val status = event.raw.string("status")
-                val tag = event.raw.obj("tag")
-                val eslId = tag?.int("esl_id")
+                val tag = event.raw.obj("tag") ?: return
+                val eslId = tag.int("esl_id", -1)
+                val groupId = tag.int("group_id", -1)
                 val apDisplayed = event.raw.boolOrNull("ap_displayed")
-                val detail = if (apDisplayed == null) {
-                    status
-                } else {
-                    "$status ap_displayed=$apDisplayed"
-                }
-                updateLatestMatching(cmd, eslId) { task ->
+                updateMatching(cmd, eslId, groupId) { task ->
                     task.copy(
                         status = when (status) {
                             "ok" -> TaskStatus.Ok
                             "timeout" -> TaskStatus.Timeout
                             else -> TaskStatus.Error
                         },
-                        detail = detail,
-                        updatedAtMs = System.currentTimeMillis(),
+                        detail = event.raw.string("message", status),
+                        apDisplayed = apDisplayed,
                     )
                 }
-                appendLog("I", "command_result cmd=$cmd status=$status ap_displayed=$apDisplayed")
-                completeCommandWaiters(cmd, eslId, status)
+                appendLog("I", "command_result cmd=$cmd group=$groupId id=$eslId status=$status ap_displayed=$apDisplayed")
                 if (cmd == EslCommands.UNASSOCIATE) {
                     scope.launch {
                         try {
@@ -726,21 +845,21 @@ class EslRpcClient(
                     }
                 }
             }
-            EslEvents.IMAGE_TRANSFER_PROGRESS -> {
+            EslEvents.IMAGE_TRANSFER_PROGRESS, EslEvents.BADGE_TRANSFER_PROGRESS -> {
                 val offset = event.raw.int("offset")
+                // The AP reports offset 0 as soon as it starts connecting to the Tag.
+                if (offset <= 0) return
                 val total = event.raw.int("total")
-                updateLatestMatching(EslCommands.TRANSFER_IMAGE_TO_TAG, event.raw.int("esl_id")) {
+                val cmd = if (event.name == EslEvents.BADGE_TRANSFER_PROGRESS) {
+                    EslCommands.TRANSFER_BADGE_IMAGE_TO_TAG
+                } else EslCommands.TRANSFER_IMAGE_TO_TAG
+                // Older progress reports have no group. Terminal results always require both IDs.
+                val group = event.raw.int("group_id", -1).takeIf { it >= 0 }
+                updateMatching(cmd, event.raw.int("esl_id", -1), group) {
                     it.copy(status = TaskStatus.Running, detail = "$offset/$total")
                 }
             }
             EslEvents.IMAGE_UPLOADED -> appendLog("I", "image_uploaded ${event.raw}")
-            EslEvents.BADGE_TRANSFER_PROGRESS -> {
-                val offset = event.raw.int("offset")
-                val total = event.raw.int("total")
-                updateLatestMatching(EslCommands.TRANSFER_BADGE_IMAGE_TO_TAG, event.raw.int("esl_id")) {
-                    it.copy(status = TaskStatus.Running, detail = "$offset/$total")
-                }
-            }
             EslEvents.BADGE_IMAGE_UPLOADED -> appendLog("I", "badge_image_uploaded ${event.raw}")
             EslEvents.SCAN_RESULT -> {
                 val addr = event.raw.string("ble_addr")
@@ -763,6 +882,17 @@ class EslRpcClient(
             EslEvents.TAG_STATE_CHANGED -> {
                 appendLog("I", "tag_state ${event.raw}")
                 val state = event.raw.string("state")
+                if (state == "updating") {
+                    // Associated Tags enter Updating when the encrypted ACL is ready.
+                    val target = event.raw.obj("tag") ?: event.raw
+                    val id = target.int("esl_id", -1)
+                    val group = target.int("group_id", -1)
+                    for (cmd in listOf(EslCommands.TRANSFER_IMAGE_TO_TAG, EslCommands.TRANSFER_BADGE_IMAGE_TO_TAG)) {
+                        updateMatching(cmd, id, group) {
+                            if (it.status == TaskStatus.Running) it else it.copy(status = TaskStatus.Running, detail = state)
+                        }
+                    }
+                }
                 if (state == "synchronized" || state == "unassociated") {
                     scope.launch {
                         try {
@@ -772,10 +902,8 @@ class EslRpcClient(
                     }
                 }
             }
-            EslEvents.PROVISION_FAILED -> appendLog(
-                "W",
-                "provision_failed ${event.raw.string("ble_addr")} ${event.raw.string("reason")}",
-            )
+            EslEvents.PROVISION_PROGRESS, EslEvents.PROVISION_COMPLETE, EslEvents.PROVISION_FAILED ->
+                synchronized(stateLock) { handleProvisionEvent(event) }
             EslEvents.AP_STATUS_CHANGED -> appendLog("I", "ap_status_changed")
             EslEvents.RECOVERY_SUMMARY_CHANGED -> {
                 appendLog(
@@ -800,6 +928,88 @@ class EslRpcClient(
                 }
             }
             else -> appendLog("D", "event ${event.name}")
+        }
+    }
+
+    // Called under stateLock, including when replaying events received before the ACK.
+    private fun handleProvisionEvent(event: IncomingMessage.Event) {
+        if (connectionState.value != ApConnectionState.Ready) return
+        val addr = event.raw.string("ble_addr")
+        val cmd = event.raw.string("cmd", EslCommands.PROVISION_TAG)
+        val id = event.raw.int("esl_id", -1)
+        val group = event.raw.int("group_id", -1)
+        val reason = event.raw.string("reason")
+        val stage = event.raw.string("stage")
+        val legacyFailure = event.name == EslEvents.PROVISION_FAILED && "cmd" !in event.raw &&
+            "esl_id" !in event.raw && "group_id" !in event.raw
+        if (addr.isBlank() || (cmd != EslCommands.PROVISION_TAG && cmd != EslCommands.REPROVISION_TAG) ||
+            (!legacyFailure && (id !in 0..254 || group !in 0..127))
+        ) return
+
+        val task = _tasks.value.firstOrNull { it.isProvision && it.inFlight }
+        if (task != null) {
+            if (task.command != cmd || !task.tagBleAddr.equals(addr, ignoreCase = true)) return
+            if (task.status == TaskStatus.Pending) {
+                earlyProvisionEvents.add(event)
+                return
+            }
+            if (!legacyFailure && (task.tagEslId != id || task.tagGroupId != group)) return
+            updateTask(task.id) {
+                when {
+                    !it.inFlight -> it
+                    event.name == EslEvents.PROVISION_COMPLETE -> it.copy(status = TaskStatus.Ok, detail = "synchronized")
+                    event.name == EslEvents.PROVISION_FAILED -> it.copy(status = TaskStatus.Error, detail = reason)
+                    else -> it.copy(status = TaskStatus.Running, detail = stage)
+                }
+            }
+        }
+
+        // A reconnect can restore a running Tag without restoring the original phone task.
+        val reprovision = cmd == EslCommands.REPROVISION_TAG
+        val progress = event.name == EslEvents.PROVISION_PROGRESS
+        _tags.update { tags ->
+            tags.map { tag ->
+                val matches = tag.bleAddr.equals(addr, ignoreCase = true) &&
+                    (legacyFailure || (tag.eslId == id && tag.groupId == group)) &&
+                    (if (tag.provisioning) (tag.reprovisionState == "running") == reprovision else task != null)
+                when {
+                    !matches -> tag
+                    progress -> if (tag.provisioning && stage.isNotBlank()) tag.copy(provisionStage = stage) else tag
+                    event.name == EslEvents.PROVISION_COMPLETE -> tag.copy(
+                        provisionStage = null, reprovisionState = null, provisionPhase = "active",
+                        quarantineReason = null, failureReason = null,
+                        productState = if (tag.isQuarantined) "recovering" else tag.productState,
+                    )
+                    else -> tag.copy(
+                        provisionStage = null, failureReason = reason,
+                        reprovisionState = if (reprovision && tag.provisionPhase != "active") "retry" else null,
+                    )
+                }
+            }
+        }
+        appendLog("I", "${event.name} $addr $stage $reason")
+        if (!progress) {
+            provisionRevision++
+            refreshProvisionStatus()
+        }
+    }
+
+    private fun refreshProvisionStatus() {
+        val current = session
+        if (connectionState.value != ApConnectionState.Ready) return
+        scope.launch {
+            repeat(2) {
+                if (session != current || connectionState.value != ApConnectionState.Ready) return@launch
+                try {
+                    listTags()
+                    getApStatus()
+                    return@launch
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    appendLog("W", "provision refresh: ${e.message}")
+                }
+            }
         }
     }
 
@@ -834,9 +1044,25 @@ class EslRpcClient(
                 }
             },
             provisionPhase = o.string("provision_phase", "unknown"),
+            reprovisionState = o["reprovision_state"]?.jsonPrimitive?.contentOrNull,
+            provisionStage = o["provision_stage"]?.jsonPrimitive?.contentOrNull,
             displayWidth = o["display_width"]?.let { o.int("display_width") },
             displayHeight = o["display_height"]?.let { o.int("display_height") },
             displayType = o["display_type"]?.let { o.int("display_type") },
+            quarantineReason = o["quarantine_reason"]?.let {
+                if (it is JsonPrimitive && it.contentOrNull != null && it.content != "null") {
+                    it.content
+                } else {
+                    null
+                }
+            },
+            opsHint = o["ops_hint"]?.let {
+                if (it is JsonPrimitive && it.contentOrNull != null && it.content != "null") {
+                    it.content
+                } else {
+                    null
+                }
+            },
         )
 
     private fun createTask(
@@ -844,6 +1070,8 @@ class EslRpcClient(
         label: String,
         eslId: Int? = null,
         groupId: Int? = null,
+        bleAddr: String? = null,
+        command: String? = null,
     ): TaskRecord {
         val task = TaskRecord(
             id = UUID.randomUUID().toString(),
@@ -851,46 +1079,33 @@ class EslRpcClient(
             label = label,
             tagEslId = eslId,
             tagGroupId = groupId,
+            tagBleAddr = bleAddr,
+            command = command,
         )
-        _tasks.value = listOf(task) + _tasks.value
+        _tasks.update { listOf(task) + it }
         return task
     }
 
     private fun updateTask(id: String, transform: (TaskRecord) -> TaskRecord): TaskRecord {
         var updated: TaskRecord? = null
-        _tasks.value = _tasks.value.map {
-            if (it.id == id) {
-                val t = transform(it).copy(updatedAtMs = System.currentTimeMillis())
-                updated = t
-                t
-            } else {
-                it
+        _tasks.update { tasks ->
+            tasks.map { task ->
+                if (task.id == id) {
+                    transform(task).copy(updatedAtMs = System.currentTimeMillis()).also { updated = it }
+                } else {
+                    task
+                }
             }
         }
         return updated ?: throw IllegalStateException("task $id missing")
     }
 
-    private fun updateLatestMatching(cmd: String, eslId: Int?, transform: (TaskRecord) -> TaskRecord) {
-        val kind = when (cmd) {
-            EslCommands.UNASSOCIATE -> TaskKind.Unassociate
-            EslCommands.PING -> TaskKind.Ping
-            EslCommands.LED_CONTROL -> TaskKind.LedControl
-            EslCommands.DISPLAY_IMAGE -> TaskKind.DisplayImage
-            EslCommands.REFRESH_DISPLAY -> TaskKind.RefreshDisplay
-            EslCommands.TRANSFER_IMAGE_TO_TAG -> TaskKind.TransferImage
-            EslCommands.SCAN_START -> TaskKind.Scan
-            EslCommands.SCAN_STOP -> TaskKind.Scan
-            else -> null
-        }
-        val idx = _tasks.value.indexOfFirst {
-            (kind == null || it.kind == kind) &&
-                (eslId == null || it.tagEslId == eslId) &&
-                it.status in setOf(TaskStatus.Accepted, TaskStatus.Running, TaskStatus.Pending)
-        }
-        if (idx < 0) return
-        _tasks.value = _tasks.value.toMutableList().also {
-            it[idx] = transform(it[idx])
-        }
+    private fun updateMatching(cmd: String, eslId: Int, groupId: Int?, transform: (TaskRecord) -> TaskRecord) {
+        val target = _tasks.value.singleOrNull {
+            it.inFlight && it.command == cmd && !it.isProvision &&
+                it.tagEslId == eslId && (groupId == null || it.tagGroupId == groupId)
+        } ?: return
+        updateTask(target.id) { if (it.inFlight) transform(it) else it }
     }
 
     private fun appendLog(level: String, message: String) {
@@ -899,9 +1114,12 @@ class EslRpcClient(
     }
 
     private fun clearPending(t: Throwable) {
-        pendingCont?.resumeWithException(t)
-        pendingCont = null
-        pendingId = null
+        _tasks.update { tasks ->
+            tasks.map {
+                if (it.inFlight) it.copy(status = TaskStatus.Cancelled, detail = "disconnected") else it
+            }
+        }
+        pending?.second?.completeExceptionally(t)
     }
 
     companion object {
@@ -910,10 +1128,15 @@ class EslRpcClient(
         /** Page size when AP advertises list-tags-pagination. */
         private const val PAGE_LIMIT = 2
 
-        /**
-         * A PAwR command reaches the tag on its subevent slot, so allow a few
-         * PAwR periods plus the AP's own 30 s ECP timeout before giving up.
-         */
-        const val COMMAND_RESULT_TIMEOUT_MS = 35_000L
+        // At maximum PAI (81.92 s), submission + response may take three intervals.
+        // Provisioning and OTS have separate AP watchdogs including ACL retries and PAST.
+        const val COMMAND_RESULT_TIMEOUT_MS = 270_000L
+
+        private fun resultTimeout(kind: TaskKind): Long = when (kind) {
+            TaskKind.Provision, TaskKind.Reprovision -> 480_000L
+            TaskKind.Unassociate -> 130_000L
+            TaskKind.TransferImage -> 660_000L
+            else -> COMMAND_RESULT_TIMEOUT_MS
+        }
     }
 }

@@ -73,6 +73,8 @@ import com.espressif.espbleapp.data.LedRepeatMode
 import com.espressif.espbleapp.data.PROVISION_GROUP_CHOICES
 import com.espressif.espbleapp.data.ScannedTag
 import com.espressif.espbleapp.data.TagRecord
+import com.espressif.espbleapp.data.TaskKind
+import com.espressif.espbleapp.data.TaskStatus
 import com.espressif.espbleapp.image.EpaperScaleMode
 import com.espressif.espbleapp.image.ImageUploadIds
 import com.espressif.espbleapp.settings.AppLanguage
@@ -89,6 +91,10 @@ fun EslAppRoot(
     val message by vm.message.collectAsStateWithLifecycle()
     val busy by vm.busy.collectAsStateWithLifecycle()
     val connection by vm.connectionState.collectAsStateWithLifecycle()
+    val tasks by vm.tasks.collectAsStateWithLifecycle()
+    val tags by vm.tags.collectAsStateWithLifecycle()
+    val task = tasks.firstOrNull { it.inFlight && (it.command != null || it.kind == TaskKind.UploadImage) }
+    val remote = tags.firstOrNull { it.provisioning && connection == ApConnectionState.Ready }
     val context = LocalContext.current
 
     val navLabels = listOf(
@@ -154,8 +160,41 @@ fun EslAppRoot(
                 text = stringResource(R.string.status_label, connection.toString()),
                 style = MaterialTheme.typography.labelLarge,
             )
-            if (busy) {
+            if (busy || remote != null) {
                 Spacer(Modifier.height(8.dp))
+                if (task?.isProvision == true || remote != null) {
+                    val addr = task?.tagBleAddr ?: remote?.bleAddr.orEmpty()
+                    val stage = task?.detail?.ifBlank { null } ?: remote?.provisionStage
+                    val stageLabel = when {
+                        task?.status == TaskStatus.Pending -> R.string.progress_sending
+                        stage == "connecting" -> R.string.progress_connecting
+                        stage == "retrying" -> R.string.progress_retrying
+                        stage == "configuring" -> R.string.progress_configuring
+                        stage == "synchronizing" -> R.string.progress_synchronizing
+                        else -> R.string.progress_provision
+                    }
+                    Text(stringResource(stageLabel, addr), style = MaterialTheme.typography.bodyMedium)
+                } else if (task?.kind == TaskKind.UploadImage) {
+                    Text(stringResource(R.string.progress_upload_ap), style = MaterialTheme.typography.bodyMedium)
+                } else if (task?.kind == TaskKind.TransferImage && task.tagEslId != ESL_AP_LOCAL_ID) {
+                    val stage = if (task.status == TaskStatus.Running) {
+                        R.string.progress_transfer_tag
+                    } else {
+                        R.string.progress_connect_tag
+                    }
+                    Text(stringResource(stage), style = MaterialTheme.typography.bodyMedium)
+                } else if (task != null) {
+                    val operation = when (task.kind) {
+                        TaskKind.Ping -> R.string.cmd_ping_title
+                        TaskKind.LedControl -> R.string.cmd_led_title
+                        TaskKind.DisplayImage -> R.string.cmd_display_title
+                        TaskKind.RefreshDisplay -> R.string.cmd_refresh_title
+                        TaskKind.Unassociate -> R.string.cmd_unassociate_title
+                        else -> R.string.progress_transfer
+                    }
+                    val status = if (task.status == TaskStatus.Pending) R.string.progress_sending else R.string.progress_waiting
+                    Text(stringResource(status, stringResource(operation)), style = MaterialTheme.typography.bodyMedium)
+                }
                 LinearProgressIndicator(Modifier.fillMaxWidth())
             }
             Spacer(Modifier.height(12.dp))
@@ -266,7 +305,18 @@ fun TagListScreen(vm: MainViewModel) {
     val scannedTags by vm.scannedTags.collectAsStateWithLifecycle()
     val selected by vm.selectedTarget.collectAsStateWithLifecycle()
     val connection by vm.connectionState.collectAsStateWithLifecycle()
-    var pendingProvision by remember { mutableStateOf<ScannedTag?>(null) }
+    val inventorySession by vm.inventorySession.collectAsStateWithLifecycle()
+    var pendingProvision by remember(inventorySession) { mutableStateOf<ScannedTag?>(null) }
+    var removeTag by remember(inventorySession) { mutableStateOf<TagRecord?>(null) }
+    val hello by vm.helloInfo.collectAsStateWithLifecycle()
+    val tasks by vm.tasks.collectAsStateWithLifecycle()
+    val busy by vm.busy.collectAsStateWithLifecycle()
+    val supported = hello?.supportsReprovision == true
+    val connected = connection == ApConnectionState.Ready
+    val active = tags.firstOrNull { tag ->
+        tag.provisioning || tasks.any { it.provisioning(tag) }
+    }
+    val actionsEnabled = connected && inventorySession != null && !busy && active == null
 
     /* Status refresh on reconnect is handled by EslRpcClient.onTransportReady(). */
 
@@ -286,10 +336,10 @@ fun TagListScreen(vm: MainViewModel) {
             Button(onClick = { vm.refreshStatus() }) {
                 Text(stringResource(R.string.tags_refresh))
             }
-            Button(onClick = { vm.scanTags() }) {
+            Button(onClick = { vm.scanTags() }, enabled = actionsEnabled) {
                 Text(stringResource(R.string.tags_scan))
             }
-            Button(onClick = { vm.stopScanTags() }) {
+            Button(onClick = { vm.stopScanTags() }, enabled = actionsEnabled) {
                 Text(stringResource(R.string.tags_scan_stop))
             }
         }
@@ -299,7 +349,7 @@ fun TagListScreen(vm: MainViewModel) {
             Text(stringResource(R.string.tags_scanned_section), style = MaterialTheme.typography.titleMedium)
             Spacer(Modifier.height(4.dp))
             provisionable.forEach { tag ->
-                ScannedTagCard(tag) { pendingProvision = tag }
+                ScannedTagCard(tag, actionsEnabled) { pendingProvision = tag }
                 Spacer(Modifier.height(8.dp))
             }
             Spacer(Modifier.height(4.dp))
@@ -316,13 +366,44 @@ fun TagListScreen(vm: MainViewModel) {
             val isSelected = selectedTag != null &&
                 selectedTag.eslId == tag.eslId &&
                 selectedTag.groupId == tag.groupId
-            TagCard(tag, isSelected) { vm.selectTag(tag.eslId, tag.groupId) }
+            TagCard(
+                tag = tag,
+                selected = isSelected,
+                running = connected && tag == active,
+                actionsEnabled = actionsEnabled,
+                onProvision = if (tag.canRetryProvision || (supported && tag.canReprovision)) {
+                    { vm.provisionKnownTag(tag) }
+                } else null,
+                onRemove = if (tag.isTagUnassociated || hello?.supportsCancelProvision == true) {
+                    { removeTag = tag }
+                } else null,
+            ) {
+                vm.selectTag(tag.eslId, tag.groupId)
+            }
             Spacer(Modifier.height(8.dp))
         }
     }
 
+    removeTag?.takeIf { actionsEnabled && it in tags }?.let { tag ->
+        AlertDialog(
+            onDismissRequest = { removeTag = null },
+            title = { Text(stringResource(R.string.tag_remove)) },
+            text = { Text(stringResource(R.string.tag_remove_confirm, tag.bleAddr, tag.groupId, tag.eslId)) },
+            confirmButton = {
+                TextButton(onClick = {
+                    removeTag = null
+                    vm.removeTag(tag)
+                }) { Text(stringResource(R.string.tag_remove)) }
+            },
+            dismissButton = {
+                TextButton(onClick = { removeTag = null }) { Text(stringResource(R.string.cmd_unassociate_confirm_cancel)) }
+            },
+        )
+    }
     val provisionTag = pendingProvision
-    if (provisionTag != null) {
+    if (provisionTag != null && actionsEnabled &&
+        provisionable.any { it.bleAddr == provisionTag.bleAddr && it.addrType == provisionTag.addrType }
+    ) {
         AlertDialog(
             onDismissRequest = { pendingProvision = null },
             title = { Text(stringResource(R.string.tags_provision_group_title)) },
@@ -368,7 +449,7 @@ fun TagListScreen(vm: MainViewModel) {
 }
 
 @Composable
-private fun ScannedTagCard(tag: ScannedTag, onProvision: () -> Unit) {
+private fun ScannedTagCard(tag: ScannedTag, enabled: Boolean, onProvision: () -> Unit) {
     Card(Modifier.fillMaxWidth()) {
         Row(
             Modifier
@@ -381,7 +462,7 @@ private fun ScannedTagCard(tag: ScannedTag, onProvision: () -> Unit) {
                 Text(tag.bleAddr, style = MaterialTheme.typography.titleMedium)
                 Text(stringResource(R.string.tags_rssi_associated, tag.rssi, tag.associated))
             }
-            Button(onClick = onProvision) {
+            Button(onClick = onProvision, enabled = enabled) {
                 Text(stringResource(R.string.tags_provision))
             }
         }
@@ -411,13 +492,21 @@ private fun ApTargetCard(selected: Boolean, onClick: () -> Unit) {
 }
 
 @Composable
-private fun TagCard(tag: TagRecord, selected: Boolean, onClick: () -> Unit) {
+private fun TagCard(
+    tag: TagRecord,
+    selected: Boolean,
+    running: Boolean,
+    actionsEnabled: Boolean,
+    onProvision: (() -> Unit)?,
+    onRemove: (() -> Unit)?,
+    onClick: () -> Unit,
+) {
     Card(
         Modifier
             .fillMaxWidth()
             .clickable(onClick = onClick),
     ) {
-        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Text(
                 "${if (selected) "▶ " else ""}${tag.bleAddr}",
                 style = MaterialTheme.typography.titleMedium,
@@ -439,6 +528,34 @@ private fun TagCard(tag: TagRecord, selected: Boolean, onClick: () -> Unit) {
                     ),
                 )
             }
+            val retry = tag.canRetryProvision || tag.canRetryReprovision
+            if (running) {
+                Text(stringResource(R.string.tag_provision_running))
+            } else if (tag.isTagUnassociated || retry) {
+                Text(
+                    stringResource(when {
+                        retry -> R.string.tag_reprovision_incomplete
+                        onProvision == null -> R.string.tag_reprovision_unsupported
+                        else -> R.string.tag_quarantine_unassociated
+                    }),
+                    color = MaterialTheme.colorScheme.error,
+                    style = MaterialTheme.typography.bodySmall,
+                )
+                if (onProvision != null) {
+                    Button(
+                        onClick = onProvision,
+                        enabled = actionsEnabled,
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(stringResource(if (retry) R.string.tag_reprovision_retry else R.string.tag_reprovision))
+                    }
+                    if (onRemove != null) {
+                        OutlinedButton(onClick = onRemove, enabled = actionsEnabled, modifier = Modifier.fillMaxWidth()) {
+                            Text(stringResource(if (retry) R.string.tag_reprovision_cancel else R.string.tag_remove))
+                        }
+                    }
+                }
+            }
             Text(
                 stringResource(
                     R.string.tag_capabilities,
@@ -455,6 +572,10 @@ private fun TagCard(tag: TagRecord, selected: Boolean, onClick: () -> Unit) {
 @Composable
 fun ControlsScreen(vm: MainViewModel) {
     val tags by vm.tags.collectAsStateWithLifecycle()
+    val busy by vm.busy.collectAsStateWithLifecycle()
+    val connection by vm.connectionState.collectAsStateWithLifecycle()
+    val inventorySession by vm.inventorySession.collectAsStateWithLifecycle()
+    val ready = !busy && inventorySession != null && connection == ApConnectionState.Ready && tags.none { it.provisioning }
     val selected by vm.selectedTarget.collectAsStateWithLifecycle()
     val scope by vm.controlScope.collectAsStateWithLifecycle()
     val hello by vm.helloInfo.collectAsStateWithLifecycle()
@@ -465,17 +586,18 @@ fun ControlsScreen(vm: MainViewModel) {
     val groupOnline = tag != null && vm.groupHasOnlineTag(tag.groupId)
     val useGroup = !isAp && groupBroadcastCapable && scope == ControlScope.Group
     val selectedControllable = tag?.isControllable == true
-    val pawrEnabled = when {
+    val pawrEnabled = ready && when {
         isAp -> false
         useGroup -> groupOnline
         else -> selectedControllable
     }
-    val displayEnabled = when {
+    val displayEnabled = ready && when {
         isAp -> true
         useGroup -> true
         else -> selectedControllable
     }
-    var showUnassociateConfirm by rememberSaveable { mutableStateOf(false) }
+    val canUnassociate = ready && tag != null && tag.reprovisionState == null && !tag.canRetryProvision
+    var showUnassociateConfirm by remember(inventorySession, tag?.bleAddr, selected) { mutableStateOf(false) }
 
     LaunchedEffect(groupBroadcastCapable, isAp) {
         if ((!groupBroadcastCapable || isAp) && scope == ControlScope.Group) {
@@ -564,6 +686,7 @@ fun ControlsScreen(vm: MainViewModel) {
             }
         }
 
+        /*
         CollapsibleCommandSection(
             title = stringResource(R.string.cmd_led_title),
             summary = ledConfigSummary(ledConfig),
@@ -576,6 +699,7 @@ fun ControlsScreen(vm: MainViewModel) {
                 onApply = { vm.applyLedSelected() },
             )
         }
+        */
 
         CollapsibleCommandSection(
             title = stringResource(R.string.cmd_refresh_title),
@@ -614,7 +738,7 @@ fun ControlsScreen(vm: MainViewModel) {
         ) {
             OutlinedButton(
                 onClick = { showUnassociateConfirm = true },
-                enabled = tag != null && !isAp,
+                enabled = canUnassociate,
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 Text(stringResource(R.string.cmd_unassociate_send))
@@ -622,7 +746,7 @@ fun ControlsScreen(vm: MainViewModel) {
         }
     }
 
-    if (showUnassociateConfirm && tag != null) {
+    if (showUnassociateConfirm && canUnassociate) {
         AlertDialog(
             onDismissRequest = { showUnassociateConfirm = false },
             title = { Text(stringResource(R.string.cmd_unassociate_confirm_title)) },
@@ -633,7 +757,7 @@ fun ControlsScreen(vm: MainViewModel) {
                 TextButton(
                     onClick = {
                         showUnassociateConfirm = false
-                        vm.unassociateSelected()
+                        vm.unassociateSelected(tag)
                     },
                 ) {
                     Text(stringResource(R.string.cmd_unassociate_confirm_ok))
@@ -898,8 +1022,12 @@ fun ImageScreen(vm: MainViewModel) {
     val tags by vm.tags.collectAsStateWithLifecycle()
     val selectedTarget by vm.selectedTarget.collectAsStateWithLifecycle()
     val hello by vm.helloInfo.collectAsStateWithLifecycle()
-    val busy by vm.busy.collectAsStateWithLifecycle()
+    val working by vm.busy.collectAsStateWithLifecycle()
+    val inventorySession by vm.inventorySession.collectAsStateWithLifecycle()
+    val busy = working || tags.any { it.provisioning }
     val selectedTag = ControlTargetResolver.findTag(selectedTarget, tags)
+    val isAp = selectedTarget is ControlTarget.Ap
+    val tag = selectedTag
     val canUploadToAp = hello?.supportsBadgeImage == true
     val canTransferToTag = selectedTag?.supportsBadgeImage == true
     val context = LocalContext.current
@@ -939,7 +1067,6 @@ fun ImageScreen(vm: MainViewModel) {
         }
         vm.onBadgeImagePicked(uri.toString(), stream)
     }
-    */
 
     Column(
         Modifier
@@ -980,6 +1107,7 @@ fun ImageScreen(vm: MainViewModel) {
         EpaperTagSection(
             edit = edit,
             busy = busy,
+            canTransfer = inventorySession != null && selectedTag != null,
             onPick = {
                 pickMedia.launch(
                     PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly),
@@ -1001,6 +1129,7 @@ fun ImageScreen(vm: MainViewModel) {
 private fun EpaperTagSection(
     edit: com.espressif.espbleapp.data.ImageEditState,
     busy: Boolean,
+    canTransfer: Boolean,
     onPick: () -> Unit,
     onClear: () -> Unit,
     onSlotChanged: (Int) -> Unit,
@@ -1140,7 +1269,7 @@ private fun EpaperTagSection(
 
             Button(
                 onClick = onUploadCustom,
-                enabled = !busy && edit.readyToUpload,
+                enabled = !busy && canTransfer && edit.readyToUpload,
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 Text(stringResource(R.string.image_upload_custom_btn))
@@ -1148,7 +1277,7 @@ private fun EpaperTagSection(
 
             OutlinedButton(
                 onClick = onUploadDemo,
-                enabled = !busy,
+                enabled = !busy && canTransfer,
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 Text(stringResource(R.string.image_upload_btn))

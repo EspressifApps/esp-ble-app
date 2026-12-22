@@ -76,7 +76,7 @@ class BleUartTransport(
 
     private val framer = JsonlFramer()
     private val writeMutex = Mutex()
-    private var gatt: BluetoothGatt? = null
+    @Volatile private var gatt: BluetoothGatt? = null
     private var rxChar: BluetoothGattCharacteristic? = null
     private var txChar: BluetoothGattCharacteristic? = null
     private var mtuPayload = 20
@@ -122,6 +122,8 @@ class BleUartTransport(
 
     private val gattCallback = object : BluetoothGattCallback() {
         override fun onConnectionStateChange(g: BluetoothGatt, status: Int, newState: Int) {
+            // Closing an old AP can deliver callbacks after a new connection has started.
+            if (g !== gatt) return
             if (status != BluetoothGatt.GATT_SUCCESS) {
                 Log.w(TAG, "conn state change status=$status new=$newState")
                 failConnect(IllegalStateException("GATT status $status"))
@@ -153,6 +155,7 @@ class BleUartTransport(
         }
 
         override fun onServicesDiscovered(g: BluetoothGatt, status: Int) {
+            if (g !== gatt) return
             if (status != BluetoothGatt.GATT_SUCCESS) {
                 failConnect(IllegalStateException("service discover $status"))
                 return
@@ -185,13 +188,15 @@ class BleUartTransport(
                             )
                         }
                     }
+                    if (g !== gatt) return@launch
                     enableNotify(g, txChar!!)
+                    if (g !== gatt) return@launch
                     Log.i(TAG, "TX notify enabled (CCCD written)")
                     _connectionState.value = ApConnectionState.Ready
                     connectCont?.takeIf { it.isActive }?.resume(Unit)
                     connectCont = null
                 } catch (t: Throwable) {
-                    failConnect(t)
+                    if (g === gatt) failConnect(t)
                 }
             }
         }
@@ -201,9 +206,10 @@ class BleUartTransport(
             characteristic: BluetoothGattCharacteristic,
             value: ByteArray,
         ) {
-            if (characteristic.uuid != BleUartUuids.TX) return
+            if (g !== gatt || characteristic.uuid != BleUartUuids.TX) return
             val chunk = value.copyOf()
             rxScope.launch {
+                if (g !== gatt) return@launch
                 Log.i(TAG, "TX notify ${chunk.size} bytes")
                 framer.feed(chunk).forEach { line ->
                     Log.i(TAG, "RX line: $line")
@@ -223,6 +229,7 @@ class BleUartTransport(
         }
 
         override fun onMtuChanged(g: BluetoothGatt, mtu: Int, status: Int) {
+            if (g !== gatt) return
             if (status == BluetoothGatt.GATT_SUCCESS) {
                 mtuPayload = maxOf(20, min(mtu - 3, BleUartUuids.GATT_MAX_ATTR_LEN))
                 Log.i(TAG, "onMtuChanged mtu=$mtu payload=$mtuPayload")
@@ -238,6 +245,7 @@ class BleUartTransport(
             descriptor: BluetoothGattDescriptor,
             status: Int,
         ) {
+            if (g !== gatt) return
             Log.i(TAG, "onDescriptorWrite uuid=${descriptor.uuid} status=$status")
             if (status == BluetoothGatt.GATT_SUCCESS) {
                 descCont?.takeIf { it.isActive }?.resume(Unit)
@@ -254,7 +262,7 @@ class BleUartTransport(
             characteristic: BluetoothGattCharacteristic,
             status: Int,
         ) {
-            if (writeWaitEpoch != writeEpoch) {
+            if (g !== gatt || writeWaitEpoch != writeEpoch) {
                 return
             }
             Log.d(TAG, "onCharacteristicWrite uuid=${characteristic.uuid} status=$status")
@@ -294,6 +302,12 @@ class BleUartTransport(
 
     override suspend fun connect(address: String) {
         reconnectJob?.cancel()
+        reconnectJob = null
+        openConnection(address)
+    }
+
+    private suspend fun openConnection(address: String) {
+        if (gatt != null) closeConnection()
         userDisconnect = false
         lastAddress = address
         stopScan()
@@ -302,10 +316,9 @@ class BleUartTransport(
             ?: throw IllegalStateException("Device not found: $address")
         suspendCancellableCoroutine { cont ->
             connectCont = cont
-            gatt = device.connectGatt(appContext, false, gattCallback, BluetoothDevice.TRANSPORT_LE)
-            cont.invokeOnCancellation {
-                gatt?.disconnect()
-            }
+            val connection = device.connectGatt(appContext, false, gattCallback, BluetoothDevice.TRANSPORT_LE)
+            gatt = connection
+            cont.invokeOnCancellation { connection?.disconnect() }
         }
     }
 
@@ -314,16 +327,21 @@ class BleUartTransport(
         reconnectJob?.cancel()
         reconnectJob = null
         _connectionState.value = ApConnectionState.Disconnecting
-        gatt?.disconnect()
-        gatt?.close()
+        closeConnection()
+        _connectionState.value = ApConnectionState.Disconnected
+    }
+
+    private fun closeConnection() {
+        val previous = gatt
         gatt = null
+        previous?.disconnect()
+        previous?.close()
         rxChar = null
         txChar = null
         rxJob.cancelChildren()
         framer.reset()
         writeEpoch++
         writeCont = null
-        _connectionState.value = ApConnectionState.Disconnected
     }
 
     override suspend fun sendLine(json: String) {
@@ -597,7 +615,7 @@ class BleUartTransport(
                 delay(delayMs)
                 try {
                     Log.i(TAG, "auto-reconnect $address attempt=${it + 1}")
-                    connect(address)
+                    openConnection(address)
                     return@launch
                 } catch (t: Throwable) {
                     Log.w(TAG, "reconnect failed: ${t.message}")

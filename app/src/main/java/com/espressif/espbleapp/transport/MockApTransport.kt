@@ -88,6 +88,17 @@ class MockApTransport(
             .put("retry_count", 1)
             .put("failure_reason", "ping_timeout")
             .put("provision_phase", "active"),
+        JSONObject()
+            .put("ble_addr", "aa:bb:cc:dd:ee:03")
+            .put("addr_type", 0)
+            .put("esl_id", 1)
+            .put("group_id", 2)
+            .put("esl_addr", 0x201)
+            .put("valid", true)
+            .put("state", "unassociated")
+            .put("product_state", "quarantined")
+            .put("quarantine_reason", "tag_unassociated")
+            .put("provision_phase", "active"),
     )
 
     private var uploadImageId: Int? = null
@@ -205,6 +216,7 @@ class MockApTransport(
                                 "scan_start",
                                 "scan_stop",
                                 "provision_tag",
+                                "reprovision_tag",
                                 "cancel_provision",
                                 "unassociate",
                                 "ping",
@@ -270,6 +282,17 @@ class MockApTransport(
                 )
             }
             "cancel_provision" -> {
+                val selector = data.optJSONObject("tag")
+                val removed = tags.removeAll {
+                    it.optInt("esl_id") == selector?.optInt("esl_id", -1) &&
+                        it.optInt("group_id") == selector?.optInt("group_id", -1) &&
+                        it.optString("provision_phase") in listOf("prepared", "bonded", "configured") &&
+                        it.optString("reprovision_state") != "running" && it.isNull("provision_stage")
+                }
+                if (!removed) {
+                    replyError(id, "invalid_argument", "no incomplete provision")
+                    return
+                }
                 replyOk(id, JSONObject().put("status", "ok"))
             }
             "scan_start" -> {
@@ -289,6 +312,23 @@ class MockApTransport(
             "scan_stop" -> {
                 replyOk(id, JSONObject().put("status", "accepted"))
             }
+            "reprovision_tag" -> {
+                val target = data.optJSONObject("tag") ?: JSONObject()
+                val tag = tags.find {
+                    it.optString("ble_addr").equals(target.optString("ble_addr"), ignoreCase = true) &&
+                        it.optInt("addr_type") == target.optInt("addr_type", -1) &&
+                        it.optInt("esl_id") == target.optInt("esl_id", -1) &&
+                        it.optInt("group_id") == target.optInt("group_id", -1)
+                }
+                if (tag == null || (tag.optString("quarantine_reason") != "tag_unassociated" &&
+                        tag.optString("reprovision_state") != "retry")) {
+                    replyError(id, "not_ready", "tag not eligible for reprovision")
+                    return
+                }
+                tag.put("product_state", "recovering").put("provision_phase", "prepared")
+                    .put("quarantine_reason", JSONObject.NULL).put("reprovision_state", "running")
+                simulateProvision(id, "reprovision_tag", tag)
+            }
             "provision_tag" -> {
                 val tagObj = data.optJSONObject("tag") ?: JSONObject()
                 val bleAddr = tagObj.optString("ble_addr")
@@ -296,8 +336,18 @@ class MockApTransport(
                     replyError(id, "invalid_argument", "missing tag.ble_addr")
                     return
                 }
-                if (tags.any { it.optString("ble_addr").equals(bleAddr, ignoreCase = true) }) {
-                    replyError(id, "invalid_argument", "tag already provisioned")
+                val existing = tags.find { it.optString("ble_addr").equals(bleAddr, ignoreCase = true) }
+                if (existing != null) {
+                    if (existing.optString("provision_phase") in listOf("prepared", "bonded", "configured") &&
+                        existing.isNull("provision_stage") && existing.isNull("reprovision_state") &&
+                        existing.optInt("esl_id") == data.optInt("esl_id", -1) &&
+                        existing.optInt("group_id") == data.optInt("group_id", -1) &&
+                        existing.optInt("addr_type") == tagObj.optInt("addr_type", -1)
+                    ) {
+                        simulateProvision(id, "provision_tag", existing)
+                    } else {
+                        replyError(id, "invalid_argument", "tag already provisioned or target changed")
+                    }
                     return
                 }
                 val eslId = if (data.has("esl_id")) data.optInt("esl_id") else tags.size
@@ -306,61 +356,29 @@ class MockApTransport(
                     replyError(id, "invalid_argument", "esl_id already used")
                     return
                 }
-                replyOk(
-                    id,
-                    JSONObject()
-                        .put("status", "accepted")
-                        .put("esl_id", eslId)
-                        .put("group_id", groupId),
-                )
-                scope.launch {
-                    emitEvent(
-                        JSONObject()
-                            .put("event", "tag_state_changed")
-                            .put("ble_addr", bleAddr)
-                            .put("esl_id", eslId)
-                            .put("group_id", groupId)
-                            .put("state", "associating"),
-                    )
-                    delay(600)
-                    tags.add(
-                        JSONObject()
-                            .put("ble_addr", bleAddr.lowercase())
-                            .put("addr_type", tagObj.optInt("addr_type", 0))
-                            .put("esl_id", eslId)
-                            .put("group_id", groupId)
-                            .put("esl_addr", eslId)
-                            .put("state", "synchronized")
-                            .put("current_image_index", 0)
-                            .put("has_display", true)
-                            .put("has_led", true)
-                            .put("has_sensor", true)
-                            .put("num_displays", 1)
-                            .put("max_image_index", 3)
-                            .put("display_width", 296)
-                            .put("display_height", 128)
-                            .put("display_type", 1)
-                            .put("valid", true)
-                            .put("product_state", "online")
-                            .put("esl_runtime_state", "synchronized")
-                            .put("associated", true)
-                            .put("desired_state", "active")
-                            .put("time_synced", true)
-                            .put("recovery_generation", 1)
-                            .put("last_seen_uptime_ms", 0)
-                            .put("retry_count", 0)
-                            .put("failure_reason", JSONObject.NULL)
-                            .put("provision_phase", "active"),
-                    )
-                    emitEvent(
-                        JSONObject()
-                            .put("event", "tag_state_changed")
-                            .put("ble_addr", bleAddr)
-                            .put("esl_id", eslId)
-                            .put("group_id", groupId)
-                            .put("state", "synchronized"),
-                    )
-                }
+                val record = JSONObject()
+                    .put("ble_addr", bleAddr.lowercase())
+                    .put("addr_type", tagObj.optInt("addr_type", 0))
+                    .put("esl_id", eslId)
+                    .put("group_id", groupId)
+                    .put("esl_addr", (groupId shl 8) or eslId)
+                    .put("current_image_index", 0)
+                    .put("has_display", true)
+                    .put("has_led", true)
+                    .put("has_sensor", true)
+                    .put("num_displays", 1)
+                    .put("max_image_index", 3)
+                    .put("display_width", 296)
+                    .put("display_height", 128)
+                    .put("display_type", 1)
+                    .put("valid", true)
+                    .put("desired_state", "active")
+                    .put("recovery_generation", 1)
+                    .put("last_seen_uptime_ms", 0)
+                    .put("retry_count", 0)
+                    .put("failure_reason", JSONObject.NULL)
+                tags.add(record)
+                simulateProvision(id, "provision_tag", record)
             }
             "unassociate" -> {
                 val tag = data.optJSONObject("tag") ?: JSONObject()
@@ -460,7 +478,7 @@ class MockApTransport(
                         commandResult(
                             cmd,
                             tag,
-                            apDisplayed = if (isDisplay) apDisplayed else null,
+                            apDisplayed = if (broadcast && isDisplay) apDisplayed else null,
                             elapsedMs = if (broadcast) 0 else 400,
                         ),
                     )
@@ -535,14 +553,15 @@ class MockApTransport(
                 }
                 replyOk(id, JSONObject().put("status", "accepted"))
                 scope.launch {
-                    delay(200)
                     emitEvent(
                         JSONObject()
                             .put("event", "image_transfer_progress")
                             .put("esl_id", tag.optInt("esl_id"))
-                            .put("offset", stored.dataLen / 2)
+                            .put("offset", 0)
                             .put("total", stored.dataLen),
                     )
+                    delay(200)
+                    emitEvent(JSONObject().put("event", "tag_state_changed").put("tag", tag).put("state", "updating"))
                     delay(300)
                     emitEvent(
                         JSONObject()
@@ -701,6 +720,38 @@ class MockApTransport(
                 }
             }
             else -> replyError(id, "unsupported_cmd", data.optString("cmd"))
+        }
+    }
+
+    private suspend fun simulateProvision(id: String, cmd: String, tag: JSONObject) {
+        val eslId = tag.getInt("esl_id")
+        val group = tag.getInt("group_id")
+        fun event(name: String) = JSONObject().put("event", name).put("cmd", cmd)
+            .put("ble_addr", tag.getString("ble_addr")).put("esl_id", eslId).put("group_id", group)
+
+        tag.put("product_state", "recovering").put("provision_phase", "prepared")
+            .put("provision_stage", "connecting").put("state", "configuring")
+            .put("failure_reason", JSONObject.NULL)
+            .put("time_synced", false).put("associated", false)
+        replyOk(id, JSONObject().put("status", "accepted").put("provision_stage", "connecting")
+            .put("esl_id", eslId).put("group_id", group))
+        scope.launch {
+            for (stage in listOf("configuring", "synchronizing")) {
+                delay(600)
+                writeMutex.withLock {
+                    tag.put("provision_stage", stage)
+                    if (stage == "synchronizing") tag.put("provision_phase", "configured")
+                    emitEvent(event("provision_progress").put("stage", stage))
+                }
+            }
+            delay(900)
+            writeMutex.withLock {
+                tag.remove("provision_stage")
+                tag.put("product_state", "online").put("state", "synchronized")
+                    .put("esl_runtime_state", "synchronized").put("provision_phase", "active")
+                    .put("time_synced", true).put("associated", true).put("reprovision_state", JSONObject.NULL)
+                emitEvent(event("provision_complete"))
+            }
         }
     }
 

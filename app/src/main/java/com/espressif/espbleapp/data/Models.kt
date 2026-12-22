@@ -55,6 +55,10 @@ data class TagRecord(
     val displayWidth: Int? = null,
     val displayHeight: Int? = null,
     val displayType: Int? = null,
+    val quarantineReason: String? = null,
+    val opsHint: String? = null,
+    val reprovisionState: String? = null,
+    val provisionStage: String? = null,
 ) {
     /** PAwR controls allowed when online (recovery-v1) or legacy synchronized. */
     val isControllable: Boolean
@@ -62,6 +66,29 @@ data class TagRecord(
             productState != "unknown" -> productState == "online"
             else -> state == "synchronized"
         }
+
+    val isQuarantined: Boolean
+        get() = productState == "quarantined"
+
+    val isTagUnassociated: Boolean
+        get() = isQuarantined && quarantineReason == "tag_unassociated"
+
+    val provisioning: Boolean
+        get() = provisionStage != null || reprovisionState == "running"
+
+    private val incomplete: Boolean
+        get() = valid && bleAddr.isNotBlank() && eslId in 0..254 && groupId in 0..127 &&
+            !provisioning && provisionPhase in listOf("prepared", "bonded", "configured")
+
+    val canRetryProvision: Boolean
+        get() = incomplete && reprovisionState == null
+
+    val canRetryReprovision: Boolean
+        get() = incomplete && reprovisionState == "retry"
+
+    val canReprovision: Boolean
+        get() = valid && (canRetryReprovision || (isTagUnassociated && provisionPhase == "active")) &&
+            !provisioning
 
     /** Mosaico Full RGB badge display advertised by ESL Display Information. */
     val supportsBadgeImage: Boolean
@@ -79,6 +106,12 @@ data class HelloInfo(
 ) {
     val supportsGroupBroadcast: Boolean
         get() = capabilities.contains("group-broadcast")
+
+    val supportsCancelProvision: Boolean
+        get() = capabilities.contains("cancel_provision")
+
+    val supportsReprovision: Boolean
+        get() = capabilities.contains("reprovision_tag")
 
     /** Mosaico AP advertises the 480×480 RGB565 badge upload/transfer commands. */
     val supportsBadgeImage: Boolean
@@ -181,6 +214,8 @@ enum class TaskKind {
     UploadImage,
     TransferImage,
     Unassociate,
+    Provision,
+    Reprovision,
     Scan,
     Other,
 }
@@ -202,10 +237,23 @@ data class TaskRecord(
     val status: TaskStatus = TaskStatus.Pending,
     val tagEslId: Int? = null,
     val tagGroupId: Int? = null,
+    val tagBleAddr: String? = null,
+    val command: String? = null,
+    val apDisplayed: Boolean? = null,
     val detail: String = "",
     val createdAtMs: Long = System.currentTimeMillis(),
     val updatedAtMs: Long = System.currentTimeMillis(),
-)
+) {
+    val inFlight: Boolean
+        get() = status == TaskStatus.Pending || status == TaskStatus.Accepted || status == TaskStatus.Running
+
+    val isProvision: Boolean
+        get() = kind == TaskKind.Provision || kind == TaskKind.Reprovision
+
+    fun provisioning(tag: TagRecord): Boolean =
+        isProvision && inFlight && tagBleAddr.equals(tag.bleAddr, ignoreCase = true) &&
+            (tagEslId == null || tagEslId == tag.eslId) && (tagGroupId == null || tagGroupId == tag.groupId)
+}
 
 data class LogLine(
     val level: String,

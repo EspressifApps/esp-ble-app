@@ -47,7 +47,7 @@
 | 信封版本 `v` | `1` |
 | 单飞（single-flight） | 同一时刻仅允许一个非空 `id` 挂起；否则返回 `busy` |
 | 同步 ACK 超时（手机） | 5 s |
-| 异步 `command_result` 超时 | `accepted` 后 30 s |
+| 手机等待最终结果的上限 | PAwR 270 秒，解除关联 130 秒，配网和重配 480 秒，传图 660 秒。AP 提前返回结果时立即结束等待。 |
 | `id` 格式 | UUID 字符串或 `req-<monotonic>` |
 | UI 中 Tag 地址 | `ble_addr` 小写 `aa:bb:cc:dd:ee:ff` |
 | 默认加密 | DevKit 明文 NUS；后续再上 SC |
@@ -117,6 +117,7 @@
     "transfer_badge_image_to_tag",
     "list_badge_images",
     "unassociate",
+    "reprovision_tag",
     "cancel_provision",
     "recovery-v1",
     "list-tags-pagination",
@@ -251,7 +252,7 @@ PAwR 命令（`ping`、`led_control`、`display_image`、`refresh_display`）：
 
 ### `cmd=cancel_provision`
 
-仅取消无 bond 的 `PREPARED` 记录并释放槽位。不能删除 ACTIVE/BONDED 记录。**没有** `transfer_ownership` 命令。
+取消未完成的配网（`prepared`、`bonded` 或 `configured`），删除该设备在 AP 上的 bond 并释放槽位和 ID。不能取消 `active` 记录或运行中的重配。若要保留原 ID，请对 `reprovision_state=retry` 的记录重试 `reprovision_tag`。
 
 ### 事件
 
@@ -310,19 +311,42 @@ APP 应在这些事件上刷新 `get_ap_status` / `list_tags`。
 - 线缆上 `esl_id` / `group_id` 可选；省略时 AP 自动分配下一个空闲 `esl_id`。
 - **APP UX（集群灯控 demo）：** 扫描结果点「配网」时必须从固定 **Group 0 / 1 / 2 / 3** 中选择（不可自由输入），并始终把所选值作为 `group_id` 下发。
 
-同步：`{"status":"accepted","esl_id":1,"group_id":0}`
-
-异步事件：
+AP 受理后返回分配的 ID，App 保持任务进行中。支持分阶段进度的 AP 在回执和正在配网的 `list_tags` 记录里加入 `provision_stage`。
 
 ```json
-{"event":"tag_state_changed","ble_addr":"aa:bb:cc:dd:ee:ff","esl_id":1,"group_id":0,"state":"synchronized"}
+{"status":"accepted","esl_id":1,"group_id":0,"provision_stage":"connecting"}
 ```
 
-失败时：
+普通配网和重配共用下列事件，`cmd` 与原请求一致。阶段包括连接中 `connecting`、等待重试 `retrying`、配置中 `configuring` 和等待 PAST 同步 `synchronizing`。最后一条事件为成功或失败之一。
 
 ```json
-{"event":"provision_failed","ble_addr":"aa:bb:cc:dd:ee:ff","reason":"connect_timeout"}
+{"event":"provision_progress","cmd":"provision_tag","ble_addr":"aa:bb:cc:dd:ee:ff","esl_id":1,"group_id":0,"stage":"synchronizing"}
+{"event":"provision_complete","cmd":"provision_tag","ble_addr":"aa:bb:cc:dd:ee:ff","esl_id":1,"group_id":0}
+{"event":"provision_failed","cmd":"provision_tag","ble_addr":"aa:bb:cc:dd:ee:ff","esl_id":1,"group_id":0,"reason":"connect timeout"}
 ```
+
+断开连接后，App 清空设备列表和选中的价签，收到当前 AP 的完整列表后再开放操作。若事件先于回执到达，App 等待回执确认分配的 ID 后再处理。收到匹配的成功或失败事件时，App 立即清除运行状态，即使随后刷新列表失败也不会继续显示配网中。
+
+普通配网中断后，若记录处于 `prepared`、`bonded` 或 `configured`，且 `reprovision_state` 和 `provision_stage` 均为空，可直接重试 `provision_tag`。沿用 `tag` 中的地址和地址类型，并在与 `tag` 同级的字段中传入保留的 `group_id` 和 `esl_id`。若 AP 声明支持 `cancel_provision`，也可确认移除并释放预留的 ID。
+
+App 按命令、BLE 地址、组号和 ESL ID 匹配结果。AP 确认同步并保存后才发送成功事件。断线后请重新连接并刷新列表。丢失最终通知时，刷新确认同一设备已激活、在线且已同步也可以结束等待。旧版 AP 可以省略阶段和普通配网事件的 `cmd`，旧版失败事件可能只带 BLE 地址和原因。
+
+### `cmd=reprovision_tag`
+
+仅在 `hello.capabilities` 包含 `reprovision_tag` 时启用。首次重配要求原记录处于 `active`，且 `product_state=quarantined`、`quarantine_reason=tag_unassociated`。从原记录复制全部四个字段，任何不一致都会被拒绝。
+
+```json
+{"cmd":"reprovision_tag","tag":{"ble_addr":"aa:bb:cc:dd:ee:ff","addr_type":0,"group_id":2,"esl_id":7}}
+```
+
+AP 返回 `{"status":"accepted","esl_id":7,"group_id":2}` 表示请求已接收。待同步和保存成功后才会发送完成事件。失败事件带有原因。
+
+```jsonl
+{"event":"provision_complete","cmd":"reprovision_tag","ble_addr":"aa:bb:cc:dd:ee:ff","esl_id":7,"group_id":2}
+{"event":"provision_failed","cmd":"reprovision_tag","ble_addr":"aa:bb:cc:dd:ee:ff","esl_id":7,"group_id":2,"reason":"connect timeout"}
+```
+
+断线重连后读取 `list_tags`。记录的 `reprovision_state` 为 `running` 时请等待，`retry` 时可以用相同参数重试，其他情况为 `null`。重试复用本次新密钥和 ID。仅在确定放弃保留 ID 时对 `retry` 记录发送 `cancel_provision`。普通离线不允许重配。旧 AP 可用“解除关联”后重新扫描，ID 可能变化。
 
 ### `cmd=ping`（ESL，位于 `op=esl` 内）
 
@@ -495,6 +519,8 @@ CRC32 使用 IEEE reflected 算法，与 Java `CRC32` 和 ESP `esp_crc32_le` 一
 
 ### `cmd=unassociate`
 
+对已确认为 `quarantined` 且原因为 `tag_unassociated` 的记录，AP 直接清理本地关联并释放原 ID。需要保留 ID 时请使用 `reprovision_tag`。其他正常关联的设备走下述 ECP 流程。
+
 请求：
 
 ```json
@@ -520,7 +546,8 @@ AP 按需连接 Tag（已同步 Tag 走 PAwR 连接流程），发送 ESL Unasso
 |-------|------|
 | `scan_result` | 发现 |
 | `tag_state_changed` | 生命周期 |
-| `command_result` | PAwR 命令完成 / 超时 |
+| `command_result` | 按 `cmd` 和 `tag` 中的两个 ID 匹配控制、传图、解除关联的最终结果 |
+| `provision_progress` / `provision_complete` / `provision_failed` | 配网或重配进度、完成或失败 |
 | `image_transfer_progress` | OTS |
 | `image_uploaded` | 上传会话完成 |
 | `log` | 诊断行 |

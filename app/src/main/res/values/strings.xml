@@ -248,6 +248,34 @@
     <string name="badge_err_no_frame">No converted badge frame — choose an image first</string>
     <string name="badge_err_unsupported_ap">Connected AP does not advertise badge image commands</string>
     <string name="badge_err_unsupported_tag">Selected Tag is not a Full RGB 480×480 badge</string>
+    <string name="tag_quarantine_unassociated">Association lost. Keep the Tag powered on to reprovision with the same group and ESL ID.</string>
+    <string name="tag_reprovision">Reprovision with original IDs</string>
+    <string name="tag_provision_running">Provisioning… Keep the Tag powered on.</string>
+    <string name="progress_sending">Sending request · %1$s</string>
+    <string name="progress_provision">Provisioning %1$s · Waiting for synchronization</string>
+    <string name="progress_connecting">Connecting to %1$s…</string>
+    <string name="progress_retrying">Retrying connection to %1$s…</string>
+    <string name="progress_configuring">Connected · Configuring %1$s…</string>
+    <string name="progress_synchronizing">Waiting for PAST synchronization · %1$s</string>
+    <string name="progress_waiting">%1$s · Waiting for the result…</string>
+    <string name="progress_transfer">Image transfer</string>
+    <string name="progress_upload_ap">Uploading image to AP…</string>
+    <string name="progress_connect_tag">Connecting to TAG…</string>
+    <string name="progress_transfer_tag">Transferring image to TAG…</string>
+    <string name="msg_provision_complete">%1$s synchronized · Group %2$d, ESL ID %3$d</string>
+    <string name="msg_provision_failed">Could not provision %1$s (%2$s).</string>
+    <string name="msg_task_failed">%1$s failed (%2$s).</string>
+    <string name="msg_task_disconnected">Disconnected. Reconnect and refresh to check the result for %1$s.</string>
+    <string name="msg_task_timeout">Timed out waiting for %1$s. Refresh to check the result.</string>
+    <string name="msg_group_submitted">%1$s broadcast submitted. Individual Tags do not acknowledge it.</string>
+    <string name="tag_reprovision_incomplete">Provisioning is incomplete. The group and ESL ID are reserved.</string>
+    <string name="tag_reprovision_retry">Retry provisioning</string>
+    <string name="tag_reprovision_cancel">Cancel and remove</string>
+    <string name="tag_reprovision_unsupported">Association lost. This AP cannot preserve IDs. Unassociate in Controls, then scan again.</string>
+    <string name="tag_remove">Remove device</string>
+    <string name="tag_remove_confirm">Remove %1$s from the AP? This releases ESL ID %3$d in group %2$d and discards the reservation.</string>
+    <string name="msg_reprovision_complete">%1$s rejoined with its original group and ESL ID.</string>
+    <string name="msg_reprovision_failed">Could not reprovision %1$s (%2$s).</string>
 
     <!-- Settings -->
     <string name="settings_title">Settings</string>
@@ -261,8 +289,6 @@
     <string name="msg_select_tag">Select a Tag first</string>
     <string name="msg_busy">Busy: %1$s</string>
     <string name="msg_done">Done: %1$s</string>
-    <string name="msg_provision_started">Provision started, esl_id=%1$d group_id=%2$d</string>
-    <string name="msg_unassociate_started">Unassociate started for esl_id=%1$d</string>
     <string name="busy_scan_devices">Scan devices</string>
     <string name="busy_stop_scan">Stop scan</string>
     <string name="busy_connect">Connect %1$s</string>
