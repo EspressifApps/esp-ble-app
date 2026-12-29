@@ -2,6 +2,7 @@ package com.espressif.espbleapp.viewmodel
 
 import android.app.Application
 import android.graphics.Bitmap
+import android.util.Log
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import java.io.InputStream
@@ -144,8 +145,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     val supportsApBadgeImage: Boolean
         get() = helloInfo.value?.supportsBadgeImage == true
 
-    fun groupHasOnlineTag(groupId: Int): Boolean =
-        tags.value.any { it.groupId == groupId && it.isControllable }
+    fun groupHasOnlineTag(groupId: Int): Boolean {
+        val match = tags.value.any { it.groupId == groupId && it.isControllable }
+        Log.d("MainViewModel", "groupHasOnlineTag(groupId=$groupId) -> match=$match, tags=${tags.value.map { "id=${it.eslId}, group=${it.groupId}, state=${it.state}, prodState=${it.productState}, controllable=${it.isControllable}" }}")
+        return match
+    }
 
     fun setAppLanguage(language: AppLanguage) {
         viewModelScope.launch {

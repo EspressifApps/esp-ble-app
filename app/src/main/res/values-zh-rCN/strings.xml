@@ -261,7 +261,7 @@
     <string name="msg_task_failed">%1$s 操作失败（%2$s）</string>
     <string name="msg_task_disconnected">连接已断开，请重新连接并刷新以确认 %1$s 的执行结果。</string>
     <string name="msg_task_timeout">等待 %1$s 的执行结果超时，请刷新确认。</string>
-    <string name="msg_group_submitted">%1$s 广播已提交，价签不会逐个应答。</string>
+    <string name="msg_group_submitted">%1$s 整组广播已提交。提示：组播为无回执指令，价签不会逐个返回确认。</string>
     <string name="tag_reprovision_incomplete">配网未完成，原组号和 ESL ID 已保留。</string>
     <string name="tag_reprovision_retry">重试配网</string>
     <string name="tag_reprovision_cancel">取消配网并移除</string>

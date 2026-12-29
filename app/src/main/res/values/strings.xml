@@ -267,7 +267,7 @@
     <string name="msg_task_failed">%1$s failed (%2$s).</string>
     <string name="msg_task_disconnected">Disconnected. Reconnect and refresh to check the result for %1$s.</string>
     <string name="msg_task_timeout">Timed out waiting for %1$s. Refresh to check the result.</string>
-    <string name="msg_group_submitted">%1$s broadcast submitted. Individual Tags do not acknowledge it.</string>
+    <string name="msg_group_submitted">%1$s group broadcast submitted. Note: Group commands do not receive individual tag acknowledgments.</string>
     <string name="tag_reprovision_incomplete">Provisioning is incomplete. The group and ESL ID are reserved.</string>
     <string name="tag_reprovision_retry">Retry provisioning</string>
     <string name="tag_reprovision_cancel">Cancel and remove</string>

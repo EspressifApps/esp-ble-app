@@ -659,16 +659,17 @@ fun ControlsScreen(vm: MainViewModel) {
                 stringResource(R.string.controls_ap_pawr_hint),
                 style = MaterialTheme.typography.bodySmall,
             )
-        } else if (tag != null && !pawrEnabled) {
+        } else if (tag != null && useGroup && !groupOnline) {
             Text(
-                if (useGroup) {
-                    stringResource(R.string.controls_group_display_only, tag.groupId)
-                } else {
-                    stringResource(
-                        R.string.controls_not_ready,
-                        if (tag.productState != "unknown") tag.productState else tag.state,
-                    )
-                },
+                stringResource(R.string.controls_group_display_only, tag.groupId),
+                style = MaterialTheme.typography.bodySmall,
+            )
+        } else if (tag != null && !pawrEnabled && !useGroup) {
+            Text(
+                stringResource(
+                    R.string.controls_not_ready,
+                    if (tag.productState != "unknown") tag.productState else tag.state,
+                ),
                 style = MaterialTheme.typography.bodySmall,
             )
         }

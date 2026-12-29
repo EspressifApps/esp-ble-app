@@ -63,8 +63,8 @@ data class TagRecord(
     /** PAwR controls allowed when online (recovery-v1) or legacy synchronized. */
     val isControllable: Boolean
         get() = when {
-            productState != "unknown" -> productState == "online"
-            else -> state == "synchronized"
+            productState != "unknown" -> productState == "online" || productState == "active" || productState == "synchronized"
+            else -> state == "online" || state == "synchronized" || state == "active"
         }
 
     val isQuarantined: Boolean
